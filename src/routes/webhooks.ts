@@ -9,8 +9,10 @@ import { computeFeeBreakdown } from '../lib/pricing';
 import { getPlatformSettings } from '../services/platformSettings';
 import { notify } from '../services/notify';
 import { capturePaypalOrder, verifyPaypalWebhook } from '../services/payments/paypal';
+import { resolvePayoutFromWebhook } from '../services/payouts';
 import { recordPromoRedemption } from '../services/promos';
-import { verifyStreamWebhook } from '../services/stream';
+import { overwriteMessageText, verifyStreamWebhook } from '../services/stream';
+import { redactContactInfo } from '../lib/contactFilter';
 
 /**
  * Credit the provider's wallet for a just-confirmed visit.
@@ -149,7 +151,33 @@ router.post(
       return;
     }
 
-    const event = req.body as { data?: { tx_ref?: string; status?: string } };
+    const event = req.body as {
+      event?: string;
+      'event.type'?: string;
+      data?: { tx_ref?: string; status?: string; reference?: string; id?: number | string; complete_message?: string };
+    };
+
+    // Transfers (money OUT to a provider) arrive on the same endpoint as
+    // charges, distinguished by event type. Handled before the charge path
+    // because a transfer payload also carries a `status`, and letting it
+    // fall through would try to resolve a payout id as a payment id.
+    const eventName = event.event ?? event['event.type'] ?? '';
+    if (eventName.startsWith('transfer')) {
+      const status = String(event.data?.status ?? '').toUpperCase();
+      // Flutterwave transfers end in exactly one of these; anything else
+      // (e.g. NEW/PENDING) is still in flight and deliberately ignored.
+      if (status === 'SUCCESSFUL' || status === 'FAILED') {
+        await resolvePayoutFromWebhook({
+          reference: event.data?.reference,
+          providerReference: event.data?.id != null ? String(event.data.id) : undefined,
+          paid: status === 'SUCCESSFUL',
+          failureReason: event.data?.complete_message,
+        });
+      }
+      res.json({ received: true });
+      return;
+    }
+
     const txRef = event.data?.tx_ref; // we set tx_ref = our payment id
     const paid = event.data?.status === 'successful';
 
@@ -176,8 +204,29 @@ interface PaypalWebhookEvent {
     id?: string;
     /** Round-tripped from order creation — this is our payment id. */
     custom_id?: string;
+    /** PAYMENT.PAYOUTS-ITEM.* — echoes the sender_item_id we set to our payout reference. */
+    payout_item_id?: string;
+    payout_item?: { sender_item_id?: string };
+    /** Present on failed payout items. */
+    errors?: { message?: string };
   };
 }
+
+/**
+ * PayPal payout item outcomes. SUCCEEDED is the only settlement; the rest are
+ * all terminal failures that must return the money to the provider's balance.
+ * UNCLAIMED is deliberately absent — it means the recipient hasn't accepted
+ * yet, which is neither settled nor failed.
+ */
+const PAYPAL_PAYOUT_EVENTS: Record<string, boolean> = {
+  'PAYMENT.PAYOUTS-ITEM.SUCCEEDED': true,
+  'PAYMENT.PAYOUTS-ITEM.FAILED': false,
+  'PAYMENT.PAYOUTS-ITEM.DENIED': false,
+  'PAYMENT.PAYOUTS-ITEM.RETURNED': false,
+  'PAYMENT.PAYOUTS-ITEM.BLOCKED': false,
+  'PAYMENT.PAYOUTS-ITEM.REFUNDED': false,
+  'PAYMENT.PAYOUTS-ITEM.CANCELED': false,
+};
 
 /**
  * POST /webhooks/paypal — verified payment lifecycle:
@@ -211,6 +260,22 @@ router.post(
     }
 
     const event = req.body as PaypalWebhookEvent;
+
+    // Payout item outcome (money OUT to a provider) — handled first for the
+    // same reason as the Flutterwave transfer branch: it shares this endpoint
+    // with charge events but resolves against payouts, not payments.
+    if (event.event_type && event.event_type in PAYPAL_PAYOUT_EVENTS) {
+      await resolvePayoutFromWebhook({
+        // sender_item_id is the payout reference we sent; fall back to
+        // PayPal's own item id if an event omits it.
+        reference: event.resource?.payout_item?.sender_item_id,
+        providerReference: event.resource?.payout_item_id,
+        paid: PAYPAL_PAYOUT_EVENTS[event.event_type],
+        failureReason: event.resource?.errors?.message,
+      });
+      res.json({ received: true });
+      return;
+    }
 
     // Buyer approved in the PayPal UI — capture so the money actually moves.
     // PayPal then emits PAYMENT.CAPTURE.COMPLETED, which marks us paid below.
@@ -274,6 +339,23 @@ router.post(
     const channelId = event.channel_id ?? event.cid?.split(':')[1];
 
     if (event.type === 'message.new' && message && senderId && channelId) {
+      // Anti-disintermediation: mask contact details before this message goes
+      // anywhere else. `safeText` is what we persist, preview, and notify on —
+      // the original never leaves this handler except into original_text.
+      const original = message.text ?? '';
+      const { text: safeText, redacted } = redactContactInfo(original);
+
+      if (redacted) {
+        // Overwrite the copy Stream already delivered. Best-effort and first,
+        // to shrink the window in which a watching client shows the original;
+        // a failure here must not cost us the redacted DB record below.
+        try {
+          await overwriteMessageText(message.id, safeText, senderId);
+        } catch (err) {
+          console.error('[stream webhook] redaction overwrite failed:', err instanceof Error ? err.message : err);
+        }
+      }
+
       try {
         const db = getDb();
         const [conversation] = await db.select().from(conversations).where(eq(conversations.id, channelId));
@@ -287,14 +369,18 @@ router.post(
               streamId: message.id,
               conversationId: channelId,
               senderId,
-              text: message.text ?? '',
+              text: safeText,
+              redacted,
+              // Only kept when we actually masked something — we do not store a
+              // second copy of ordinary conversation.
+              originalText: redacted ? original : null,
               createdAt: message.created_at ? new Date(message.created_at) : new Date(),
             })
             .onConflictDoNothing({ target: messages.streamId }); // dedupe retries
           await db
             .update(conversations)
             .set({
-              lastMessage: message.text ?? '',
+              lastMessage: safeText,
               updatedAt: new Date(),
               unread: senderId === conversation.patientId ? conversation.unread : conversation.unread + 1,
             })
@@ -304,9 +390,9 @@ router.post(
           // when the doctor profile is linked to an account.
           if (senderId === conversation.patientId) {
             const [doc] = await db.select().from(doctors).where(eq(doctors.id, conversation.doctorId));
-            if (doc?.userId) await notify(doc.userId, 'New Message', message.text ?? 'You have a new message.');
+            if (doc?.userId) await notify(doc.userId, 'New Message', safeText || 'You have a new message.');
           } else {
-            await notify(conversation.patientId, 'New Message', message.text ?? 'You have a new message.');
+            await notify(conversation.patientId, 'New Message', safeText || 'You have a new message.');
           }
         }
       } catch (err) {

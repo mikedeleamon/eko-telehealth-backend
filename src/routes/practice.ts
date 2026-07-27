@@ -11,6 +11,8 @@ import {
   labs,
   medicalNotes,
   payments,
+  pharmacies,
+  pharmacyPreferences,
   prescriptions,
   rosterPatients,
   users,
@@ -29,6 +31,7 @@ import { formatClockTime, formatJoined, formatNaira } from '../lib/format';
 import { auditAccess } from '../middleware/audit';
 import { requireAuth, requireAccountType } from '../middleware/auth';
 import { getDoctorAvailability, setDoctorAvailability } from '../services/availability';
+import { createAndDispatchPayout } from '../services/payouts';
 import { notify } from '../services/notify';
 import { toAppointment } from './appointments';
 import { capabilitiesFor } from '../lib/providerCapabilities';
@@ -551,7 +554,7 @@ router.post(
 // ── Prescriptions ───────────────────────────────────────────────────────────
 
 /** Map a prescription row to the client shape. */
-export function toPrescription(p: PrescriptionRow) {
+export function toPrescription(p: PrescriptionRow, pharmacyName?: string) {
   return {
     id: p.id,
     patientId: p.patientId,
@@ -568,8 +571,25 @@ export function toPrescription(p: PrescriptionRow) {
     doctorId: p.doctorId ?? '',
     doctorName: p.doctorName,
     datePrescribed: p.datePrescribed,
+    // Referral / fulfillment (Batch 4). pharmacyId null = not referred, which
+    // is a normal outcome: the patient just takes it to a pharmacy themselves.
+    pharmacyId: p.pharmacyId ?? undefined,
+    pharmacyName,
+    fulfillmentStatus: p.fulfillmentStatus,
+    fulfillmentNote: p.fulfillmentNote ?? undefined,
     createdAt: p.createdAt.toISOString(),
   };
+}
+
+/**
+ * Resolve pharmacy names for a batch of prescriptions in one query, so a list
+ * of N referred prescriptions doesn't become N+1 lookups.
+ */
+export async function pharmacyNamesFor(rows: PrescriptionRow[]): Promise<Map<string, string>> {
+  const ids = [...new Set(rows.map((r) => r.pharmacyId).filter((id): id is string => !!id))];
+  if (!ids.length) return new Map();
+  const found = await getDb().select().from(pharmacies).where(inArray(pharmacies.id, ids));
+  return new Map(found.map((ph) => [ph.id, ph.name]));
 }
 
 /**
@@ -587,7 +607,8 @@ router.get(
       .from(prescriptions)
       .where(eq(prescriptions.patientId, patientId))
       .orderBy(desc(prescriptions.createdAt));
-    res.json(rows.map(toPrescription));
+    const names = await pharmacyNamesFor(rows);
+    res.json(rows.map((r) => toPrescription(r, r.pharmacyId ? names.get(r.pharmacyId) : undefined)));
   }),
 );
 
@@ -611,6 +632,8 @@ router.post(
         quantity: z.string().min(1),
         refills: z.string().min(1),
         instructions: z.string().max(500).optional(),
+        /** Refer straight to a directory pharmacy at prescribe time (Batch 4). */
+        pharmacyId: z.string().uuid().optional(),
       })
       .parse(req.body);
 
@@ -634,9 +657,76 @@ router.post(
         doctorId: docId,
         doctorName,
         datePrescribed,
+        pharmacyId: input.pharmacyId,
+        fulfillmentStatus: input.pharmacyId ? 'sent' : 'none',
+        referredAt: input.pharmacyId ? new Date() : null,
       })
       .returning();
-    res.status(201).json(toPrescription(row!));
+    const names = await pharmacyNamesFor([row!]);
+    res.status(201).json(toPrescription(row!, row!.pharmacyId ? names.get(row!.pharmacyId) : undefined));
+  }),
+);
+
+/**
+ * GET /practice/patients/:patientId/preferred-pharmacy — the patient's own
+ * saved pharmacy, so the prescribe screen can default the referral to it
+ * instead of making the doctor guess where their patient actually collects.
+ * Null when they haven't set one, or set free text (which isn't referable —
+ * only a directory pharmacy can receive a referral).
+ */
+router.get(
+  '/patients/:patientId/preferred-pharmacy',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const patientId = await resolvePatientId(param(req, 'patientId'));
+    const [pref] = await db.select().from(pharmacyPreferences).where(eq(pharmacyPreferences.userId, patientId));
+    if (!pref?.pharmacyId) return void res.json(null);
+    const [pharmacy] = await db.select().from(pharmacies).where(eq(pharmacies.id, pref.pharmacyId));
+    res.json(pharmacy && pharmacy.active ? { id: pharmacy.id, name: pharmacy.name, address: pharmacy.address } : null);
+  }),
+);
+
+/**
+ * POST /practice/prescriptions/:id/refer — route an existing prescription to
+ * a directory pharmacy (SOW 1.7). Separate from prescribe-time referral
+ * because the decision often comes after: the patient says where they'd
+ * rather collect once they've seen the script.
+ *
+ * Re-referring is allowed while the pharmacy hasn't acted, and resets the
+ * lifecycle — but not once it's already been accepted or collected, since by
+ * then the first pharmacy may have stock committed against it.
+ */
+router.post(
+  '/prescriptions/:id/refer',
+  auditAccess('prescription'),
+  asyncHandler(async (req, res) => {
+    const { pharmacyId } = z.object({ pharmacyId: z.string().uuid() }).parse(req.body);
+    const db = getDb();
+
+    const [existing] = await db.select().from(prescriptions).where(eq(prescriptions.id, param(req, 'id')));
+    if (!existing) throw new HttpError(404, 'Prescription not found');
+    if (['accepted', 'ready', 'collected'].includes(existing.fulfillmentStatus)) {
+      throw new HttpError(409, `This prescription is already being filled (${existing.fulfillmentStatus}).`);
+    }
+
+    const [pharmacy] = await db.select().from(pharmacies).where(eq(pharmacies.id, pharmacyId));
+    if (!pharmacy) throw new HttpError(404, 'Pharmacy not found');
+    if (!pharmacy.active) throw new HttpError(409, `${pharmacy.name} is not currently accepting referrals.`);
+
+    const [row] = await db
+      .update(prescriptions)
+      .set({ pharmacyId, fulfillmentStatus: 'sent', fulfillmentNote: null, referredAt: new Date() })
+      .where(eq(prescriptions.id, existing.id))
+      .returning();
+
+    // The patient is the one waiting on this, so they get told. patientId may
+    // be a roster id for a walk-in with no account — notify() is a no-op then.
+    await notify(
+      existing.patientId,
+      'Prescription Sent to Pharmacy',
+      `Your ${existing.drug} prescription was sent to ${pharmacy.name}.`,
+    );
+    res.json(toPrescription(row!, pharmacy.name));
   }),
 );
 
@@ -825,7 +915,10 @@ function summarizeEarnings(rows: EarningsLedgerRow[]) {
         }
       }
     } else {
-      balance -= item.amount;
+      // A failed withdrawal must NOT reduce the balance — the rail rejected
+      // it, so that money never left and is spendable again. Only in-flight
+      // ('pending') and completed ('settled') withdrawals deduct.
+      if (item.status !== 'failed') balance -= item.amount;
       if (item.status === 'pending') pending += item.amount;
     }
   }
@@ -845,12 +938,14 @@ router.get(
 );
 
 /**
- * POST /practice/payouts — withdraw `amount` from the wallet balance.
+ * POST /practice/payouts — withdraw `amount` to the provider's saved payout
+ * destination.
  *
- * The destination is meant to be the doctor's saved payment method, resolved
- * server-side (never sent by the client) — /me/payment-method isn't wired to
- * this yet, so the withdrawal is simply recorded 'pending', as if queued for
- * an operator/payment-rail to settle, matching the mock's cash-out behavior.
+ * The destination is always resolved server-side from payout_methods, never
+ * accepted from the client: a request body that could name its own recipient
+ * would let anyone redirect someone else's earnings. Settlement is
+ * asynchronous — this returns once the rail has accepted the transfer, and
+ * only the rail's webhook marks it actually paid.
  */
 router.post(
   '/payouts',
@@ -861,20 +956,23 @@ router.post(
     if (amount < MIN_CASHOUT) throw new HttpError(400, `Minimum withdrawal is ${formatNaira(MIN_CASHOUT)}.`);
 
     const db = getDb();
+
+    // KYC gate (locked decision, 2026-07-23): money only leaves the platform
+    // to an identity someone actually reviewed. The gov-ID flow and its admin
+    // review already exist, so this is the check that gives them teeth.
+    const [me] = await db.select().from(users).where(eq(users.id, req.user!.id));
+    if (me?.govIdStatus !== 'verified') {
+      throw new HttpError(403, 'Verify your government ID before withdrawing earnings.');
+    }
+
     const rows = await db.select().from(earningsLedger).where(eq(earningsLedger.doctorId, docId));
     const { balance } = summarizeEarnings(rows);
     if (amount > balance) throw new HttpError(409, 'Withdrawal exceeds available balance.');
 
-    const now = new Date();
-    await db.insert(earningsLedger).values({
-      doctorId: docId,
-      kind: 'withdrawal',
-      title: 'Withdrawal',
-      date: formatJoined(now),
-      time: formatClockTime(now),
-      amount,
-      status: 'pending',
-    });
+    const payout = await createAndDispatchPayout({ doctorId: docId, userId: req.user!.id, amount });
+    if (payout.status === 'failed') {
+      throw new HttpError(502, payout.failureReason ?? 'The payment provider rejected this transfer. Please try again.');
+    }
 
     const updated = await db
       .select()

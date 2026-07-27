@@ -9,6 +9,9 @@ import { HttpError, ServiceNotConfiguredError } from '../../lib/errors';
 
 const baseUrl = () => (env.paypal.environment === 'live' ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com');
 
+/** Shared with the payout side (paypalPayout.ts) so both hit the same environment. */
+export const paypalBaseUrl = baseUrl;
+
 async function getAccessToken(): Promise<string> {
   const creds = Buffer.from(`${env.paypal.clientId}:${env.paypal.secret}`).toString('base64');
   const res = await fetch(`${baseUrl()}/v1/oauth2/token`, {
@@ -23,6 +26,9 @@ async function getAccessToken(): Promise<string> {
   if (!res.ok || !data.access_token) throw new HttpError(502, 'PayPal authentication failed', data);
   return data.access_token;
 }
+
+/** Shared with the payout side so one OAuth implementation serves money in and money out. */
+export const paypalAccessToken = getAccessToken;
 
 export async function createPaypalOrder(args: {
   txRef: string;

@@ -275,7 +275,10 @@ async function seed() {
   await db.insert(s.reviews).values([
     { author: 'Martin D.', subject: 'Dr. Amara Okafor', direction: 'patient→provider', rating: 5, text: 'Very attentive and explained everything clearly. The video visit saved me a full day of travel.', submittedAt: 'Jul 4, 2026', status: 'pending' },
     { author: 'Dr. Chinedu Eze', subject: 'Yusuf I.', direction: 'provider→patient', rating: 4, text: 'Punctual and provided complete history ahead of the consultation.', submittedAt: 'Jul 3, 2026', status: 'pending' },
-    { author: 'Ngozi N.', subject: 'Dr. James Whitfield', direction: 'patient→provider', rating: 2, text: 'Call started 25 minutes late and was cut short. Contact me at 0803-XXX-XXXX to discuss.', submittedAt: 'Jul 2, 2026', status: 'pending' },
+    // The number here is deliberately real-shaped: this row is the live
+    // end-to-end case for the anti-disintermediation filter
+    // (src/lib/contactFilter.ts), so it has to be something the filter catches.
+    { author: 'Ngozi N.', subject: 'Dr. James Whitfield', direction: 'patient→provider', rating: 2, text: 'Call started 25 minutes late and was cut short. Contact me at 0803-456-7890 to discuss.', submittedAt: 'Jul 2, 2026', status: 'pending' },
     // Published patient→provider reviews for the seeded live doctor, so the
     // App Store-style reviews page has real data (average + distribution).
     { author: 'Alex F.', subject: 'Dr. Amara Okafor MD', direction: 'patient→provider', rating: 5, title: 'So many words, so little time', text: 'Excellent doctor! Very thorough and caring. Took the time to answer every one of my questions and never made me feel rushed. The follow-up notes were detailed and easy to understand.', verified: true, commentsCount: 100, submittedAt: 'Apr 16, 2026', status: 'published' },

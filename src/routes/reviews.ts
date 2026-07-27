@@ -6,6 +6,7 @@ import { appointments, reviews, users } from '../db/schema';
 import { asyncHandler } from '../lib/http';
 import { requireAuth } from '../middleware/auth';
 import { isProviderAccountType } from '../lib/providerAccess';
+import { redactContactInfo } from '../lib/contactFilter';
 
 const router = Router();
 
@@ -104,6 +105,14 @@ router.post(
     // on reviews.rating.
     const rating = Math.round((communicationRating + experienceRating + speedyResponseRating) / 3);
 
+    // Anti-disintermediation (src/lib/contactFilter.ts). Reviews are read by
+    // everyone rather than one counterparty, so a phone number left in a review
+    // body leaks far wider than the same number left in a chat message. The
+    // pending-moderation queue would usually catch it, but this makes the text
+    // safe even if a review is published without a close read.
+    const safeText = redactContactInfo(text).text;
+    const safeTitle = title ? redactContactInfo(title).text : undefined;
+
     const db = getDb();
     const [author] = await db.select().from(users).where(eq(users.id, req.user!.id));
     const authorName = author ? `${author.firstName} ${author.lastName}` : req.user!.email;
@@ -127,8 +136,8 @@ router.post(
         communicationRating,
         experienceRating,
         speedyResponseRating,
-        title: title ?? null,
-        text,
+        title: safeTitle ?? null,
+        text: safeText,
         verified: !!priorVisit,
         submittedAt,
         status: 'pending',

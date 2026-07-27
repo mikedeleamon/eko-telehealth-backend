@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import { count, desc, eq, gte, inArray, sum } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, sum } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
-import { appointments, complaints, contentBlocks, currencies, doctors, payments, pharmacies, platformSettings, promoCodes, promoRedemptions, providerApplications, reviews, users } from '../db/schema';
+import { appointments, complaints, contentBlocks, conversations, currencies, doctors, earningsLedger, messages, payments, payouts, pharmacies, platformSettings, prescriptions, promoCodes, promoRedemptions, providerApplications, reviews, users } from '../db/schema';
 import { env } from '../config/env';
 import { HttpError } from '../lib/errors';
 import { asyncHandler, param } from '../lib/http';
@@ -11,6 +11,7 @@ import { requireAuth, requireAccountType } from '../middleware/auth';
 import { APPOINTMENT_PROVIDER_TYPES } from '../lib/providerCapabilities';
 import { notify } from '../services/notify';
 import { getPlatformSettings } from '../services/platformSettings';
+import { retryPayout } from '../services/payouts';
 
 const router = Router();
 // NOTE: the admin site still needs a login screen (integration guide, Step 5).
@@ -553,6 +554,53 @@ router.post(
   }),
 );
 
+/**
+ * GET /admin/messages/redacted — every message the anti-disintermediation
+ * filter masked (src/lib/contactFilter.ts), newest first.
+ *
+ * This is the only place the unmasked original is ever served, and only to an
+ * Admin: when a patient or provider files a complaint about an off-platform
+ * approach, moderating it without seeing what was actually said is guesswork.
+ * Neither participant can reach this — their own clients only ever hold the
+ * masked text.
+ */
+router.get(
+  '/messages/redacted',
+  asyncHandler(async (_req, res) => {
+    const db = getDb();
+    const rows = await db
+      .select({
+        id: messages.id,
+        conversationId: messages.conversationId,
+        text: messages.text,
+        originalText: messages.originalText,
+        createdAt: messages.createdAt,
+        senderFirstName: users.firstName,
+        senderLastName: users.lastName,
+        senderAccountType: users.accountType,
+        doctorName: doctors.name,
+      })
+      .from(messages)
+      .innerJoin(users, eq(messages.senderId, users.id))
+      .leftJoin(conversations, eq(messages.conversationId, conversations.id))
+      .leftJoin(doctors, eq(conversations.doctorId, doctors.id))
+      .where(eq(messages.redacted, true))
+      .orderBy(desc(messages.createdAt));
+    res.json(
+      rows.map((m) => ({
+        id: m.id,
+        conversationId: m.conversationId,
+        senderName: `${m.senderFirstName} ${m.senderLastName}`,
+        senderAccountType: m.senderAccountType,
+        counterpartyName: m.doctorName ?? undefined,
+        maskedText: m.text,
+        originalText: m.originalText ?? m.text,
+        sentAt: m.createdAt.toISOString(),
+      })),
+    );
+  }),
+);
+
 /** GET /admin/complaints?status=pending — support/report queue. */
 router.get(
   '/complaints',
@@ -672,6 +720,178 @@ router.patch(
     const [row] = await db.update(users).set({ govIdStatus: status }).where(eq(users.id, param(req, 'id'))).returning();
     if (!row) throw new HttpError(404, 'User not found');
     res.json({ id: row.id, govIdStatus: row.govIdStatus });
+  }),
+);
+
+/**
+ * GET /admin/payouts — provider withdrawal queue, newest first.
+ *
+ * Settlement is automatic (the rail's webhook resolves each one), so this is
+ * primarily a monitoring surface: what's in flight, what failed and why.
+ */
+router.get(
+  '/payouts',
+  asyncHandler(async (_req, res) => {
+    const db = getDb();
+    const rows = await db
+      .select({ payout: payouts, doctor: doctors })
+      .from(payouts)
+      .leftJoin(doctors, eq(doctors.id, payouts.doctorId))
+      .orderBy(desc(payouts.createdAt));
+
+    res.json(
+      rows.map(({ payout, doctor }) => ({
+        id: payout.id,
+        provider: doctor?.name ?? 'Unknown provider',
+        amount: formatNaira(payout.amount),
+        rail: payout.rail,
+        status: payout.status,
+        destination: payout.destinationLabel,
+        reference: payout.reference,
+        providerReference: payout.providerReference ?? undefined,
+        failureReason: payout.failureReason ?? undefined,
+        // Only meaningful on PayPal, where NGN is converted before sending.
+        sent: payout.sentAmount != null ? `${payout.sentCurrency} ${payout.sentAmount.toFixed(2)}` : undefined,
+        requestedAt: formatJoined(payout.createdAt),
+      })),
+    );
+  }),
+);
+
+/**
+ * POST /admin/payouts/:id/retry — re-send a failed payout.
+ *
+ * Mints a fresh idempotency reference rather than reusing the old one (see
+ * services/payouts.ts retryPayout) — replaying a reference the rail may
+ * already know is how you get either a spurious rejection or, worse, a
+ * stale success for money that never landed.
+ */
+router.post(
+  '/payouts/:id/retry',
+  asyncHandler(async (req, res) => {
+    const payout = await retryPayout(param(req, 'id'));
+    res.json({ id: payout.id, status: payout.status, failureReason: payout.failureReason ?? undefined });
+  }),
+);
+
+/**
+ * POST /admin/payouts/:id/mark-paid — manual escape hatch.
+ *
+ * For the case where money demonstrably left the account but the webhook
+ * never arrived (missed delivery, provider-side outage). Deliberately
+ * separate from retry: this asserts the transfer already happened, so using
+ * it when it hasn't will pay someone twice. Reconcile against the rail's own
+ * dashboard before reaching for it.
+ */
+router.post(
+  '/payouts/:id/mark-paid',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const [payout] = await db.select().from(payouts).where(eq(payouts.id, param(req, 'id')));
+    if (!payout) throw new HttpError(404, 'Payout not found');
+    if (payout.status === 'paid') return void res.json({ id: payout.id, status: payout.status });
+
+    await db.update(payouts).set({ status: 'paid', failureReason: null, updatedAt: new Date() }).where(eq(payouts.id, payout.id));
+    await db
+      .update(earningsLedger)
+      .set({ status: 'settled' })
+      .where(and(eq(earningsLedger.payoutId, payout.id), eq(earningsLedger.kind, 'withdrawal')));
+    res.json({ id: payout.id, status: 'paid' });
+  }),
+);
+
+/**
+ * GET /admin/prescriptions — the pharmacy referral queue (SOW 1.7).
+ *
+ * Batch 3 locked "no pharmacy self-service dashboard", so an operations
+ * admin works this queue on the pharmacies' behalf — phoning or emailing
+ * them and recording the outcome here. When pharmacy logins do land, the
+ * same lifecycle endpoints serve that UI unchanged; only who calls them
+ * changes.
+ */
+router.get(
+  '/prescriptions',
+  asyncHandler(async (_req, res) => {
+    const db = getDb();
+    const rows = await db
+      .select({ rx: prescriptions, pharmacy: pharmacies })
+      .from(prescriptions)
+      .innerJoin(pharmacies, eq(pharmacies.id, prescriptions.pharmacyId))
+      .orderBy(desc(prescriptions.referredAt));
+
+    res.json(
+      rows.map(({ rx, pharmacy }) => ({
+        id: rx.id,
+        drug: `${rx.drug} ${rx.strength}`.trim(),
+        form: rx.form,
+        quantity: rx.quantity,
+        instructions: rx.instructions ?? undefined,
+        prescribedBy: rx.doctorName,
+        datePrescribed: rx.datePrescribed,
+        pharmacy: pharmacy.name,
+        fulfillmentStatus: rx.fulfillmentStatus,
+        fulfillmentNote: rx.fulfillmentNote ?? undefined,
+      })),
+    );
+  }),
+);
+
+/**
+ * PATCH /admin/prescriptions/:id/fulfillment — advance a referral.
+ *
+ * Deliberately not a free-for-all: the lifecycle only moves forward, and
+ * 'collected'/'rejected' are terminal. Letting an operator walk a
+ * prescription backwards from 'collected' would misrepresent medication the
+ * patient already has in hand.
+ */
+const FULFILLMENT_NEXT: Record<string, string[]> = {
+  sent: ['accepted', 'rejected'],
+  accepted: ['ready', 'rejected'],
+  ready: ['collected'],
+  collected: [],
+  rejected: [],
+  none: [],
+};
+
+router.patch(
+  '/prescriptions/:id/fulfillment',
+  asyncHandler(async (req, res) => {
+    const { status, note } = z
+      .object({
+        status: z.enum(['accepted', 'ready', 'collected', 'rejected']),
+        note: z.string().max(500).optional(),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const [existing] = await db.select().from(prescriptions).where(eq(prescriptions.id, param(req, 'id')));
+    if (!existing) throw new HttpError(404, 'Prescription not found');
+    if (!existing.pharmacyId) throw new HttpError(409, 'This prescription has not been referred to a pharmacy.');
+
+    const allowed = FULFILLMENT_NEXT[existing.fulfillmentStatus] ?? [];
+    if (!allowed.includes(status)) {
+      throw new HttpError(409, `Cannot move a ${existing.fulfillmentStatus} prescription to ${status}.`);
+    }
+    if (status === 'rejected' && !note?.trim()) {
+      // A rejection the patient can't act on is worse than no rejection.
+      throw new HttpError(400, 'Give a reason when rejecting — the patient and prescriber both see it.');
+    }
+
+    const [row] = await db
+      .update(prescriptions)
+      .set({ fulfillmentStatus: status, fulfillmentNote: note ?? null })
+      .where(eq(prescriptions.id, existing.id))
+      .returning();
+
+    const MESSAGES: Record<string, string> = {
+      accepted: `${existing.drug} is being prepared by your pharmacy.`,
+      ready: `${existing.drug} is ready to collect.`,
+      collected: `${existing.drug} has been marked as collected.`,
+      rejected: `Your pharmacy could not fill ${existing.drug}: ${note ?? ''}`.trim(),
+    };
+    await notify(existing.patientId, 'Prescription Update', MESSAGES[status]!);
+
+    res.json({ id: row!.id, fulfillmentStatus: row!.fulfillmentStatus, fulfillmentNote: row!.fulfillmentNote ?? undefined });
   }),
 );
 

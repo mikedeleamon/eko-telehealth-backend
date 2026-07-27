@@ -257,6 +257,19 @@ export const messages = pgTable('messages', {
    * insert threw. Unique so webhook retries dedupe on it instead.
    */
   streamId: text('stream_id').unique(),
+  /**
+   * The anti-disintermediation filter masked contact details out of `text`
+   * (src/lib/contactFilter.ts). We redact on the message.new webhook and then
+   * overwrite the message in Stream, so there is a brief window in which the
+   * recipient's client still shows the original.
+   */
+  redacted: boolean('redacted').notNull().default(false),
+  /**
+   * The unmasked original, kept ONLY when redacted — so an admin investigating
+   * a complaint can see what was actually said. Never served to either
+   * participant.
+   */
+  originalText: text('original_text'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -465,10 +478,93 @@ export const earningsLedger = pgTable('earnings_ledger', {
   time: text('time').notNull(),
   /** Positive NGN amount; `kind` decides the sign shown. */
   amount: doublePrecision('amount').notNull(),
-  status: text('status').$type<'settled' | 'pending'>().notNull().default('settled'),
+  /**
+   * 'failed' applies only to withdrawals whose payout the rail rejected —
+   * summarizeEarnings deliberately excludes those from the balance, so a
+   * failed transfer returns the money to the provider's spendable balance
+   * instead of silently swallowing it.
+   */
+  status: text('status').$type<'settled' | 'pending' | 'failed'>().notNull().default('settled'),
   /** The visit this earning was credited for. Null for withdrawals. */
   appointmentId: uuid('appointment_id').references(() => appointments.id),
+  /** The payout this withdrawal row belongs to. Null for earnings. */
+  payoutId: uuid('payout_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * Where a provider gets paid. One row per user, upserted.
+ *
+ * Deliberately NOT a general "payment method" store: cards are absent on
+ * purpose. Patients pay through hosted gateway checkout, so no card ever
+ * needs to touch our database, and storing PANs would drag the whole
+ * platform into PCI scope for no benefit. A bank account number IS stored,
+ * because sending money to it is the entire point — it can't be tokenized
+ * away the way a charge instrument can.
+ */
+export const payoutMethods = pgTable('payout_methods', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id')
+    .references(() => users.id)
+    .notNull()
+    .unique(),
+  rail: text('rail').$type<'flutterwave_bank' | 'paypal'>().notNull(),
+  /** Account holder name, as it appears at the bank / on the PayPal account. */
+  accountName: text('account_name').notNull(),
+  /** Flutterwave bank transfers: NUBAN + the bank's Flutterwave code (see GET /banks). */
+  bankCode: text('bank_code'),
+  bankName: text('bank_name'),
+  accountNumber: text('account_number'),
+  /** PayPal Payouts: the recipient email. */
+  paypalEmail: text('paypal_email'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * A single provider withdrawal and its state on the payment rail.
+ *
+ * Split from earningsLedger on purpose: the ledger is the money record the
+ * wallet balance is computed from and must stay simple, while a payout
+ * carries rail concerns (references, retries, failure reasons, currency
+ * conversion) that would pollute it. Each payout writes exactly one
+ * 'withdrawal' ledger row, linked by earningsLedger.payoutId.
+ */
+export const payouts = pgTable('payouts', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  doctorId: uuid('doctor_id')
+    .references(() => doctors.id)
+    .notNull(),
+  userId: uuid('user_id')
+    .references(() => users.id)
+    .notNull(),
+  /** Always NGN — the canonical currency the ledger and balance are denominated in. */
+  amount: doublePrecision('amount').notNull(),
+  rail: text('rail').$type<'flutterwave_bank' | 'paypal'>().notNull(),
+  /**
+   *   queued     → created, not yet handed to the rail
+   *   processing → accepted by the rail, awaiting its webhook
+   *   paid       → rail confirmed settlement
+   *   failed     → rail rejected or reversed it; the ledger row is marked
+   *                'failed' too so the balance comes back
+   */
+  status: text('status').$type<'queued' | 'processing' | 'paid' | 'failed'>().notNull().default('queued'),
+  /**
+   * Masked destination captured AT PAYOUT TIME (e.g. "GTBank ••••4321").
+   * Snapshotted rather than joined so payout history stays truthful after a
+   * provider changes their bank details.
+   */
+  destinationLabel: text('destination_label').notNull(),
+  /** Our idempotency key, sent to the rail so a retry can never double-pay. */
+  reference: text('reference').notNull().unique(),
+  /** The rail's own id (Flutterwave transfer id / PayPal payout batch id). */
+  providerReference: text('provider_reference'),
+  /** Rail-supplied reason when status is 'failed' — shown to the admin, not the provider. */
+  failureReason: text('failure_reason'),
+  /** What actually left the account. Differs from `amount` on PayPal, which can't settle NGN. */
+  sentAmount: doublePrecision('sent_amount'),
+  sentCurrency: text('sent_currency'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 /** Admin verification queue (GET /admin/providers/applications). */
@@ -769,13 +865,30 @@ export const prescriptions = pgTable('prescriptions', {
   doctorName: text('doctor_name').notNull(),
   datePrescribed: text('date_prescribed').notNull(),
   /**
-   * Which directory pharmacy this should fill at (Batch 3 Phase 3) — column
-   * only this phase, nullable and unpopulated by any route yet. The actual
-   * routing UX (auto-fill from the patient's preference, fulfillment status)
-   * is the Referrals & Fulfillment batch's job, which needs this FK to exist
-   * first rather than adding it alongside a schema migration then too.
+   * Which directory pharmacy this prescription was routed to (Batch 4).
+   * Null means it wasn't referred anywhere — the patient takes it to a
+   * pharmacy of their own choosing, which stays a legitimate outcome and is
+   * why this is nullable rather than required.
    */
   pharmacyId: uuid('pharmacy_id').references(() => pharmacies.id),
+  /**
+   * Fulfillment lifecycle, meaningful only once pharmacyId is set:
+   *   sent      → referred to the pharmacy, not yet acknowledged
+   *   accepted  → pharmacy confirmed it can fill this
+   *   ready     → ready for pickup / dispatched
+   *   collected → the patient has it
+   *   rejected  → pharmacy can't fill it (out of stock, etc.) — reason below
+   * 'none' is the resting state for an un-referred prescription, so the
+   * column is never null and every read has a defined value.
+   */
+  fulfillmentStatus: text('fulfillment_status')
+    .$type<'none' | 'sent' | 'accepted' | 'ready' | 'collected' | 'rejected'>()
+    .notNull()
+    .default('none'),
+  /** Why the pharmacy rejected it — shown to the prescribing doctor and the patient. */
+  fulfillmentNote: text('fulfillment_note'),
+  /** When it was routed, for the pharmacy's own queue ordering. */
+  referredAt: timestamp('referred_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -870,6 +983,8 @@ export type AuditLogRow = typeof auditLog.$inferSelect;
 export type PaymentRow = typeof payments.$inferSelect;
 export type PlatformSettingsRow = typeof platformSettings.$inferSelect;
 export type EarningsLedgerRow = typeof earningsLedger.$inferSelect;
+export type PayoutMethodRow = typeof payoutMethods.$inferSelect;
+export type PayoutRow = typeof payouts.$inferSelect;
 export type PromoCodeRow = typeof promoCodes.$inferSelect;
 export type PromoRedemptionRow = typeof promoRedemptions.$inferSelect;
 export type ComplaintRow = typeof complaints.$inferSelect;

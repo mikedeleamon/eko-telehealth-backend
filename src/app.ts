@@ -5,6 +5,7 @@ import { errorHandler } from './middleware/error';
 import adminRoutes from './routes/admin';
 import appointmentRoutes from './routes/appointments';
 import authRoutes from './routes/auth';
+import bankRoutes from './routes/banks';
 import callRoutes from './routes/calls';
 import chatRoutes from './routes/chat';
 import complaintRoutes from './routes/complaints';
@@ -73,6 +74,7 @@ export function createApp() {
   app.use('/complaints', complaintRoutes);
   app.use('/currencies', currencyRoutes);
   app.use('/pharmacies', pharmacyRoutes);
+  app.use('/banks', bankRoutes);
   app.use('/content', contentRoutes);
   app.use('/uploads', uploadRoutes);
 

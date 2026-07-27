@@ -75,6 +75,27 @@ export async function ensureChannel(
   await channel.create();
 }
 
+/**
+ * Overwrite the text of a message that already exists in Stream — used by the
+ * anti-disintermediation filter to replace contact details after the fact.
+ *
+ * This is a post-hoc overwrite, so it is not airtight: Stream has already
+ * accepted and fanned out the original by the time the message.new webhook
+ * reaches us, and a client watching the channel sees the original for the
+ * moment before the update lands. Closing that window entirely needs Stream's
+ * synchronous `before-message-send` hook instead.
+ *
+ * Uses a partial update so reactions, attachments, and the message's own
+ * metadata survive untouched — only `text` changes.
+ */
+export async function overwriteMessageText(messageId: string, text: string, asUserId: string): Promise<void> {
+  const c = getServerClient();
+  // The edit is attributed to the sender rather than left userless: server-side
+  // message updates want an acting user, and the sender is guaranteed to be a
+  // member of the channel the message is in.
+  await c.partialUpdateMessage(messageId, { set: { text } }, asUserId, { skip_enrich_url: true });
+}
+
 /** Verify a Stream webhook signature (`X-Signature` header) against the secret. */
 export function verifyStreamWebhook(rawBody: string | Buffer, signature: string): boolean {
   return getServerClient().verifyWebhook(rawBody, signature);

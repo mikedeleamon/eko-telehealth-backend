@@ -10,6 +10,7 @@ import {
   insuranceInfo,
   labs,
   payments,
+  payoutMethods,
   pharmacies,
   pharmacyPreferences,
   prescriptions,
@@ -22,10 +23,11 @@ import {
 } from '../db/schema';
 import { env } from '../config/env';
 import { HttpError } from '../lib/errors';
-import { biometricsInputSchema, insertLab, labInputSchema, toBiometrics, toLab, toPrescription, upsertBiometrics } from './practice';
+import { biometricsInputSchema, insertLab, labInputSchema, pharmacyNamesFor, toBiometrics, toLab, toPrescription, upsertBiometrics } from './practice';
 import { asyncHandler, param } from '../lib/http';
 import { auditAccess } from '../middleware/audit';
 import { requireAuth } from '../middleware/auth';
+import { resolveBankAccount } from '../services/payments/flutterwavePayout';
 
 const router = Router();
 router.use(requireAuth);
@@ -205,6 +207,99 @@ router.put(
   }),
 );
 
+// ── Payout destination ──────────────────────────────────────────────────────
+
+/**
+ * Where this provider gets paid. Named "payout method", not "payment method":
+ * it is strictly money-OUT. Patients pay through hosted gateway checkout, so
+ * no card is ever stored here — accepting one would drag the platform into
+ * PCI scope for a field nothing reads.
+ */
+function toPayoutMethod(row: typeof payoutMethods.$inferSelect | undefined) {
+  if (!row) return null;
+  return {
+    rail: row.rail,
+    accountName: row.accountName,
+    bankCode: row.bankCode ?? undefined,
+    bankName: row.bankName ?? undefined,
+    // Masked on read — the full number is needed to send money, not to display it.
+    accountNumberMasked: row.accountNumber ? `••••${row.accountNumber.slice(-4)}` : undefined,
+    paypalEmail: row.paypalEmail ?? undefined,
+  };
+}
+
+/** GET /me/payout-method — null when the provider hasn't set one. */
+router.get(
+  '/payout-method',
+  asyncHandler(async (req, res) => {
+    const [row] = await getDb().select().from(payoutMethods).where(eq(payoutMethods.userId, req.user!.id));
+    res.json(toPayoutMethod(row));
+  }),
+);
+
+const payoutMethodSchema = z.discriminatedUnion('rail', [
+  z.object({
+    rail: z.literal('flutterwave_bank'),
+    bankCode: z.string().min(1),
+    bankName: z.string().min(1),
+    // NUBAN is 10 digits; rejecting anything else here saves a doomed
+    // resolve call and a confusing gateway error.
+    accountNumber: z.string().regex(/^\d{10}$/, 'Enter a valid 10-digit account number.'),
+  }),
+  z.object({ rail: z.literal('paypal'), paypalEmail: z.string().email() }),
+]);
+
+/**
+ * PUT /me/payout-method — upsert; one destination per provider.
+ *
+ * For a bank destination the account is resolved with Flutterwave first and
+ * the RESOLVED name is what gets stored, never a client-supplied one. A
+ * mistyped NUBAN usually still resolves to a real stranger's account, so
+ * this check is the difference between a rejected save and an irreversible
+ * payment to the wrong person.
+ */
+router.put(
+  '/payout-method',
+  asyncHandler(async (req, res) => {
+    const input = payoutMethodSchema.parse(req.body);
+
+    let values: typeof payoutMethods.$inferInsert;
+    if (input.rail === 'flutterwave_bank') {
+      const { accountName } = await resolveBankAccount({
+        accountNumber: input.accountNumber,
+        bankCode: input.bankCode,
+      });
+      values = {
+        userId: req.user!.id,
+        rail: 'flutterwave_bank',
+        accountName,
+        bankCode: input.bankCode,
+        bankName: input.bankName,
+        accountNumber: input.accountNumber,
+        paypalEmail: null,
+      };
+    } else {
+      const [user] = await getDb().select().from(users).where(eq(users.id, req.user!.id));
+      values = {
+        userId: req.user!.id,
+        rail: 'paypal',
+        accountName: user ? `${user.firstName} ${user.lastName}` : input.paypalEmail,
+        bankCode: null,
+        bankName: null,
+        accountNumber: null,
+        paypalEmail: input.paypalEmail,
+      };
+    }
+
+    const [row] = await getDb()
+      .insert(payoutMethods)
+      .values(values)
+      .onConflictDoUpdate({ target: payoutMethods.userId, set: { ...values, updatedAt: new Date() } })
+      .returning();
+    res.json(toPayoutMethod(row));
+  }),
+);
+
 // ── Government ID verification ──────────────────────────────────────────────
 
 function govIdUrl(key: string | null): string | null {
@@ -372,7 +467,10 @@ router.get(
       .from(prescriptions)
       .where(eq(prescriptions.patientId, req.user!.id))
       .orderBy(desc(prescriptions.createdAt));
-    res.json(rows.map(toPrescription));
+    // Resolve referred-pharmacy names in one query — a bare rows.map(toPrescription)
+    // would hand Array.map's index in as the pharmacy name.
+    const names = await pharmacyNamesFor(rows);
+    res.json(rows.map((r) => toPrescription(r, r.pharmacyId ? names.get(r.pharmacyId) : undefined)));
   }),
 );
 
