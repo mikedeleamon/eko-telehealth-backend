@@ -681,6 +681,42 @@ export const complaints = pgTable('complaints', {
   submittedAt: text('submitted_at').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  /**
+   * Support-thread state (migration 0028). A complaint is also a conversation
+   * with the platform — these three drive ordering and the unread badges on
+   * both sides. `lastMessageAt` is null until someone replies.
+   */
+  lastMessageAt: timestamp('last_message_at', { withTimezone: true }),
+  unreadForUser: integer('unread_for_user').notNull().default(0),
+  unreadForAdmin: integer('unread_for_admin').notNull().default(0),
+});
+
+/**
+ * One message in a support thread (migration 0028) — the reply channel that
+ * turns the complaint queue into an actual conversation with the platform.
+ *
+ * Note there is deliberately no anti-disintermediation filtering here (unlike
+ * chat messages and reviews): this conversation IS with the platform, so a
+ * user giving support a phone number to call them back on is the system
+ * working, not a leak to route around.
+ */
+export const supportMessages = pgTable('support_messages', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  complaintId: uuid('complaint_id')
+    .references(() => complaints.id, { onDelete: 'cascade' })
+    .notNull(),
+  authorId: uuid('author_id')
+    .references(() => users.id)
+    .notNull(),
+  /**
+   * Which side wrote this. Stored rather than derived from the author's
+   * current account type — an admin's role could change later, and the
+   * transcript must keep reading the way it did when it was written.
+   */
+  authorRole: text('author_role').$type<'user' | 'admin'>().notNull(),
+  authorName: text('author_name').notNull(),
+  body: text('body').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 /**
@@ -797,9 +833,18 @@ export const userSettings = pgTable('user_settings', {
 });
 
 /**
- * Doctor "Documents & Certifications" — uploaded credentials (license, board
- * certifications, government ID, etc.). The file bytes live in R2; this row is
- * the metadata. Scoped to the uploading user.
+ * Uploaded files, in two distinct populations that share this one table
+ * because they share the same R2-key plumbing, owner scoping and audit wiring:
+ *
+ *   - a provider's credentials (license, certification, government ID,
+ *     insurance) — "Documents & Certifications", the original purpose;
+ *   - a patient's pictures/documents of a medical condition, category
+ *     'condition' (SOW 1.6, migration 0030).
+ *
+ * `category` is what separates them, and it is load-bearing: the
+ * provider-facing read (GET /practice/patients/:patientId/documents) returns
+ * ONLY 'condition' rows, so a doctor viewing a chart never sees the patient's
+ * own ID scan or insurance card. Scoped to the uploading user either way.
  */
 export const documents = pgTable('documents', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -808,7 +853,7 @@ export const documents = pgTable('documents', {
     .notNull(),
   name: text('name').notNull(),
   category: text('category')
-    .$type<'license' | 'certification' | 'government-id' | 'insurance' | 'other'>()
+    .$type<'license' | 'certification' | 'government-id' | 'insurance' | 'condition' | 'other'>()
     .notNull()
     .default('other'),
   fileName: text('file_name').notNull(),
@@ -816,7 +861,42 @@ export const documents = pgTable('documents', {
   sizeBytes: integer('size_bytes').notNull().default(0),
   /** R2 object key returned by the presign step; null in unusual states. */
   storageKey: text('storage_key'),
+  /**
+   * The visit a condition upload was attached to (at booking, or later from
+   * Appointment Details). Null for a credential, and null for a condition
+   * photo the patient added to their record without a visit in mind.
+   */
+  appointmentId: uuid('appointment_id').references(() => appointments.id),
+  /** What the patient wants to say about it — `name` is only a title. */
+  description: text('description'),
   uploadedAt: text('uploaded_at').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * A third party invited into a visit's call (patient-feedback item 10).
+ *
+ * Entry needs both an invite from a party to the visit AND admission by the
+ * other party — see migrations/0029_call_invites.sql for why neither alone is
+ * enough. The guest is not billed: they join the same paid encounter, which is
+ * the locked product decision. Paid multi-party consultations remain their own
+ * products (appointments.isCaseConference / isPeerReview) and don't use this.
+ */
+export const callInvites = pgTable('call_invites', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  appointmentId: uuid('appointment_id')
+    .references(() => appointments.id)
+    .notNull(),
+  invitedBy: uuid('invited_by')
+    .references(() => users.id)
+    .notNull(),
+  inviteeId: uuid('invitee_id')
+    .references(() => users.id)
+    .notNull(),
+  status: text('status').$type<'invited' | 'knocking' | 'admitted' | 'declined' | 'revoked'>().notNull().default('invited'),
+  knockedAt: timestamp('knocked_at', { withTimezone: true }),
+  admittedAt: timestamp('admitted_at', { withTimezone: true }),
+  admittedBy: uuid('admitted_by').references(() => users.id),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -851,6 +931,13 @@ export const biometrics = pgTable('biometrics', {
 export const prescriptions = pgTable('prescriptions', {
   id: uuid('id').defaultRandom().primaryKey(),
   patientId: uuid('patient_id').notNull(),
+  /**
+   * Set when this prescription is for the patient's DEPENDENT, not the patient
+   * themselves — `patientId` stays the account holder either way (billing and
+   * the dual-space rule above don't change); this only says whose body the
+   * drug is actually for. NULL means it's the account holder's own.
+   */
+  dependentId: uuid('dependent_id').references(() => dependents.id),
   drug: text('drug').notNull(),
   strength: text('strength').notNull(),
   form: text('form').notNull(),
@@ -900,6 +987,8 @@ export const prescriptions = pgTable('prescriptions', {
 export const labs = pgTable('labs', {
   id: uuid('id').defaultRandom().primaryKey(),
   patientId: uuid('patient_id').notNull(),
+  /** Set when this result is the patient's DEPENDENT's, not their own. See prescriptions.dependentId. */
+  dependentId: uuid('dependent_id').references(() => dependents.id),
   testName: text('test_name').notNull(),
   loincCode: text('loinc_code'),
   specimen: text('specimen').notNull(),
@@ -928,6 +1017,13 @@ export const labs = pgTable('labs', {
 export const medicalNotes = pgTable('medical_notes', {
   id: uuid('id').defaultRandom().primaryKey(),
   patientId: uuid('patient_id').notNull(),
+  /**
+   * Set when this note documents the patient's DEPENDENT's visit, not their
+   * own. Derived automatically from the linked appointment's dependentId at
+   * write time (see POST /practice/patients/:patientId/notes) — never asked
+   * for on the authoring form. See prescriptions.dependentId.
+   */
+  dependentId: uuid('dependent_id').references(() => dependents.id),
   appointmentId: text('appointment_id').notNull(),
   date: text('date').notNull(),
   visitType: text('visit_type'),
@@ -975,6 +1071,7 @@ export type AppointmentRow = typeof appointments.$inferSelect;
 export type DependentRow = typeof dependents.$inferSelect;
 export type UserSettingsRow = typeof userSettings.$inferSelect;
 export type DocumentRow = typeof documents.$inferSelect;
+export type CallInviteRow = typeof callInvites.$inferSelect;
 export type BiometricsRow = typeof biometrics.$inferSelect;
 export type PrescriptionRow = typeof prescriptions.$inferSelect;
 export type LabRow = typeof labs.$inferSelect;
@@ -988,6 +1085,7 @@ export type PayoutRow = typeof payouts.$inferSelect;
 export type PromoCodeRow = typeof promoCodes.$inferSelect;
 export type PromoRedemptionRow = typeof promoRedemptions.$inferSelect;
 export type ComplaintRow = typeof complaints.$inferSelect;
+export type SupportMessageRow = typeof supportMessages.$inferSelect;
 export type CurrencyRow = typeof currencies.$inferSelect;
 export type ContentBlockRow = typeof contentBlocks.$inferSelect;
 export type PharmacyRow = typeof pharmacies.$inferSelect;

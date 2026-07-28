@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
-import { appointments, dependents, doctors, type AppointmentRow } from '../db/schema';
+import { appointments, dependents, doctors, users, type AppointmentRow } from '../db/schema';
 import { HttpError } from '../lib/errors';
 import { asyncHandler, param } from '../lib/http';
 import { formatLagosClockTime, formatLagosDate } from '../lib/timezone';
@@ -13,8 +13,16 @@ import { notify } from '../services/notify';
 const router = Router();
 router.use(requireAuth);
 
-/** Map a DB row to the Appointment contract. */
-export function toAppointment(a: AppointmentRow) {
+/**
+ * Map a DB row to the Appointment contract.
+ *
+ * `patientName` is passed in rather than derived here because resolving it
+ * needs a query (the dependent's name for a proxy booking, the account
+ * holder's otherwise) and this function is deliberately synchronous — callers
+ * that list appointments resolve names in one batched lookup instead of one
+ * per row. See `patientNameFor` / `patientNamesFor` below.
+ */
+export function toAppointment(a: AppointmentRow, patientName?: string) {
   return {
     id: a.id,
     doctor: a.doctorName,
@@ -32,7 +40,44 @@ export function toAppointment(a: AppointmentRow) {
     // Which dependent this visit was booked for (proxy access) — undefined
     // when the account holder booked for themselves.
     dependentId: a.dependentId ?? undefined,
+    /** Who the visit is for. The dependent on a proxy booking, not the booker. */
+    patientName,
+    /** Free text the patient gave at booking — rendered on Appointment Details. */
+    reason: a.reason ?? undefined,
   };
+}
+
+/** Who a single appointment is for — the dependent when it's a proxy booking. */
+export async function patientNameFor(a: AppointmentRow): Promise<string | undefined> {
+  const [name] = await patientNamesFor([a]).then((m) => [m.get(a.id)]);
+  return name;
+}
+
+/**
+ * Batched version of the above: one dependents query and one users query for a
+ * whole list, keyed by appointment id.
+ */
+export async function patientNamesFor(rows: AppointmentRow[]): Promise<Map<string, string>> {
+  const db = getDb();
+  const names = new Map<string, string>();
+  if (rows.length === 0) return names;
+
+  const dependentIds = [...new Set(rows.map((r) => r.dependentId).filter((id): id is string => !!id))];
+  const userIds = [...new Set(rows.filter((r) => !r.dependentId).map((r) => r.patientId))];
+
+  const dependentRows = dependentIds.length
+    ? await db.select().from(dependents).where(inArray(dependents.id, dependentIds))
+    : [];
+  const userRows = userIds.length ? await db.select().from(users).where(inArray(users.id, userIds)) : [];
+
+  const byDependent = new Map(dependentRows.map((d) => [d.id, `${d.firstName} ${d.lastName}`.trim()]));
+  const byUser = new Map(userRows.map((u) => [u.id, `${u.firstName} ${u.lastName}`.trim()]));
+
+  for (const row of rows) {
+    const name = row.dependentId ? byDependent.get(row.dependentId) : byUser.get(row.patientId);
+    if (name) names.set(row.id, name);
+  }
+  return names;
 }
 
 /** GET /appointments — the signed-in user's appointments. */
@@ -45,7 +90,8 @@ router.get(
       .from(appointments)
       .where(eq(appointments.patientId, req.user!.id))
       .orderBy(desc(appointments.createdAt));
-    res.json(rows.map(toAppointment));
+    const names = await patientNamesFor(rows);
+    res.json(rows.map((r) => toAppointment(r, names.get(r.id))));
   }),
 );
 
@@ -155,7 +201,7 @@ router.post(
       );
     }
 
-    res.status(201).json(toAppointment(row!));
+    res.status(201).json(toAppointment(row!, await patientNameFor(row!)));
   }),
 );
 
@@ -184,7 +230,7 @@ router.post(
       .where(eq(appointments.id, existing.id))
       .returning();
 
-    res.json(toAppointment(row!));
+    res.json(toAppointment(row!, await patientNameFor(row!)));
   }),
 );
 

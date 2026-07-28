@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import { and, count, desc, eq, gte, inArray, sum } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, lt, sql, sum } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
-import { appointments, complaints, contentBlocks, conversations, currencies, doctors, earningsLedger, messages, payments, payouts, pharmacies, platformSettings, prescriptions, promoCodes, promoRedemptions, providerApplications, reviews, users } from '../db/schema';
+import { appointments, complaints, contentBlocks, conversations, currencies, doctors, earningsLedger, messages, payments, payouts, pharmacies, platformSettings, prescriptions, promoCodes, promoRedemptions, providerApplications, reviews, supportMessages, users } from '../db/schema';
 import { env } from '../config/env';
 import { HttpError } from '../lib/errors';
 import { asyncHandler, param } from '../lib/http';
@@ -12,6 +12,8 @@ import { APPOINTMENT_PROVIDER_TYPES } from '../lib/providerCapabilities';
 import { notify } from '../services/notify';
 import { getPlatformSettings } from '../services/platformSettings';
 import { retryPayout } from '../services/payouts';
+import { bucketKey, bucketLabel, bucketsIn, pctChange, resolveRange } from '../services/revenue';
+import { toSupportMessage } from './complaints';
 
 const router = Router();
 // NOTE: the admin site still needs a login screen (integration guide, Step 5).
@@ -25,6 +27,13 @@ router.get(
   asyncHandler(async (_req, res) => {
     const db = getDb();
     const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    // Calendar-month boundary, not a rolling 30 days — matches the provider
+    // side's own "this month" (practice.ts summarizeEarnings). The query below
+    // used to sum every succeeded payment ever, all-time revenue mislabeled as
+    // "this month" and silently growing forever; the two dashboards disagreed
+    // on what "this month" even meant.
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
     const [[patients], [providers], [weekAppts], [revenueAgg], [pendingVer], [pendingRev], [pendingComp]] = await Promise.all([
       db.select({ value: count() }).from(users).where(eq(users.accountType, 'Patient')),
@@ -43,7 +52,7 @@ router.get(
           vat: sum(payments.vat),
         })
         .from(payments)
-        .where(eq(payments.status, 'succeeded')),
+        .where(and(eq(payments.status, 'succeeded'), gte(payments.createdAt, monthStart))),
       db.select({ value: count() }).from(providerApplications).where(eq(providerApplications.status, 'pending')),
       db.select({ value: count() }).from(reviews).where(eq(reviews.status, 'pending')),
       db.select({ value: count() }).from(complaints).where(eq(complaints.status, 'pending')),
@@ -66,6 +75,157 @@ router.get(
       pendingVerifications: pendingVer?.value ?? 0,
       pendingReviews: pendingRev?.value ?? 0,
       pendingComplaints: pendingComp?.value ?? 0,
+    });
+  }),
+);
+
+/**
+ * GET /admin/revenue — platform revenue over a date range, as a trend plus
+ * breakdowns (SOW/BRD 1.18 "Revenue Analysis").
+ *
+ * /admin/stats answers "how much this month" with one number. This answers
+ * "how is revenue moving, and where is it coming from": a bucketed series, the
+ * same-length preceding period to compare against, and splits by visit type,
+ * by gateway and by provider.
+ *
+ * Money definitions are the ones lib/pricing.ts already fixed, not new ones:
+ *   gross           what patients actually paid (patientTotal)
+ *   platformRevenue serviceCharge + providerCommission − discount
+ *   vat             patient-borne and remitted onward — a liability, reported
+ *                   separately and never folded into revenue
+ *   providerPayout  the providers' share, not ours
+ *
+ * All figures come from the canonical-NGN breakdown columns rather than
+ * `payments.amount`, which is denominated at the gateway (USD for PayPal) and
+ * would silently mix currencies if summed.
+ */
+router.get(
+  '/revenue',
+  asyncHandler(async (req, res) => {
+    const query = z
+      .object({
+        from: z.string().optional(),
+        to: z.string().optional(),
+        granularity: z.enum(['day', 'week', 'month']).optional(),
+      })
+      .parse(req.query);
+    const range = resolveRange(query);
+    const db = getDb();
+
+    // One pass over the window plus its comparison period, joined to the visit
+    // for its type/provider. Settled payments only — a pending or failed
+    // charge is not revenue.
+    const rows = await db
+      .select({
+        createdAt: payments.createdAt,
+        gateway: payments.provider,
+        consultationFee: payments.consultationFee,
+        serviceCharge: payments.serviceCharge,
+        commission: payments.providerCommission,
+        providerPayout: payments.providerPayout,
+        discount: payments.discount,
+        vat: payments.vat,
+        visitType: appointments.type,
+        doctorId: appointments.doctorId,
+        doctorName: appointments.doctorName,
+      })
+      .from(payments)
+      .leftJoin(appointments, eq(payments.appointmentId, appointments.id))
+      .where(and(eq(payments.status, 'succeeded'), gte(payments.createdAt, range.previousFrom), lt(payments.createdAt, range.to)));
+
+    const n = (v: unknown) => Number(v ?? 0);
+    const platformOf = (r: (typeof rows)[number]) => n(r.serviceCharge) + n(r.commission) - n(r.discount);
+    const grossOf = (r: (typeof rows)[number]) => n(r.consultationFee) + n(r.serviceCharge) + n(r.vat) - n(r.discount);
+
+    const inRange = rows.filter((r) => r.createdAt >= range.from);
+    const inPrevious = rows.filter((r) => r.createdAt < range.from);
+
+    const totals = {
+      gross: 0,
+      consultationFees: 0,
+      serviceCharge: 0,
+      commission: 0,
+      discount: 0,
+      vat: 0,
+      platformRevenue: 0,
+      providerPayout: 0,
+      visits: inRange.length,
+    };
+    const series = new Map(bucketsIn(range).map((key) => [key, { platformRevenue: 0, gross: 0, visits: 0 }]));
+    const byVisitType = new Map<string, { gross: number; platformRevenue: number; visits: number }>();
+    const byGateway = new Map<string, { gross: number; platformRevenue: number; visits: number }>();
+    const byProvider = new Map<string, { name: string; gross: number; platformRevenue: number; visits: number }>();
+
+    for (const r of inRange) {
+      const platform = platformOf(r);
+      const gross = grossOf(r);
+      totals.gross += gross;
+      totals.consultationFees += n(r.consultationFee);
+      totals.serviceCharge += n(r.serviceCharge);
+      totals.commission += n(r.commission);
+      totals.discount += n(r.discount);
+      totals.vat += n(r.vat);
+      totals.platformRevenue += platform;
+      totals.providerPayout += n(r.providerPayout);
+
+      const bucket = series.get(bucketKey(r.createdAt, range.granularity));
+      if (bucket) {
+        bucket.platformRevenue += platform;
+        bucket.gross += gross;
+        bucket.visits += 1;
+      }
+
+      // Payments whose appointment row is gone (or was never linked) still
+      // count toward the totals — they're real money — but can't be attributed
+      // to a visit type or provider, so they're bucketed honestly as Unknown
+      // rather than silently dropped from the breakdown.
+      const type = r.visitType ?? 'Unknown';
+      const t = byVisitType.get(type) ?? { gross: 0, platformRevenue: 0, visits: 0 };
+      byVisitType.set(type, { gross: t.gross + gross, platformRevenue: t.platformRevenue + platform, visits: t.visits + 1 });
+
+      const g = byGateway.get(r.gateway) ?? { gross: 0, platformRevenue: 0, visits: 0 };
+      byGateway.set(r.gateway, { gross: g.gross + gross, platformRevenue: g.platformRevenue + platform, visits: g.visits + 1 });
+
+      if (r.doctorId) {
+        const p = byProvider.get(r.doctorId) ?? { name: r.doctorName ?? 'Unknown provider', gross: 0, platformRevenue: 0, visits: 0 };
+        byProvider.set(r.doctorId, {
+          name: p.name,
+          gross: p.gross + gross,
+          platformRevenue: p.platformRevenue + platform,
+          visits: p.visits + 1,
+        });
+      }
+    }
+
+    const previousPlatform = inPrevious.reduce((sum, r) => sum + platformOf(r), 0);
+    const previousGross = inPrevious.reduce((sum, r) => sum + grossOf(r), 0);
+
+    res.json({
+      range: {
+        from: range.from.toISOString(),
+        // Reported as the inclusive last day the client asked for, not the
+        // exclusive bound used internally — otherwise the UI shows a range
+        // ending a day later than the one the user picked.
+        to: new Date(range.to.getTime() - 1).toISOString(),
+        granularity: range.granularity,
+      },
+      totals,
+      previous: {
+        platformRevenue: previousPlatform,
+        gross: previousGross,
+        visits: inPrevious.length,
+        platformRevenueChangePct: pctChange(totals.platformRevenue, previousPlatform),
+        grossChangePct: pctChange(totals.gross, previousGross),
+      },
+      series: [...series.entries()].map(([bucket, v]) => ({ bucket, label: bucketLabel(bucket, range.granularity), ...v })),
+      byVisitType: [...byVisitType.entries()]
+        .map(([type, v]) => ({ type, ...v }))
+        .sort((a, b) => b.platformRevenue - a.platformRevenue),
+      byGateway: [...byGateway.entries()].map(([gateway, v]) => ({ gateway, ...v })).sort((a, b) => b.gross - a.gross),
+      topProviders: [...byProvider.entries()]
+        .map(([doctorId, v]) => ({ doctorId, ...v }))
+        .sort((a, b) => b.gross - a.gross)
+        .slice(0, 10),
     });
   }),
 );
@@ -611,7 +771,9 @@ router.get(
       .select()
       .from(complaints)
       .where(eq(complaints.status, status as 'pending' | 'resolved' | 'dismissed'))
-      .orderBy(desc(complaints.createdAt));
+      // Threads waiting on a reply float up; untouched reports fall back to
+      // when they were filed.
+      .orderBy(desc(sql`coalesce(${complaints.lastMessageAt}, ${complaints.createdAt})`));
     res.json(
       rows.map((c) => ({
         id: c.id,
@@ -624,8 +786,77 @@ router.get(
         status: c.status,
         resolutionNote: c.resolutionNote ?? undefined,
         submittedAt: c.submittedAt,
+        // Support-thread state (migration 0028) — an unread count tells the
+        // console which threads are waiting on a human reply.
+        lastMessageAt: c.lastMessageAt?.toISOString(),
+        unread: c.unreadForAdmin,
       })),
     );
+  }),
+);
+
+/**
+ * GET /admin/complaints/:id/messages — the support thread, oldest first.
+ * Reading it clears the admin-side unread count.
+ */
+router.get(
+  '/complaints/:id/messages',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const complaintId = param(req, 'id');
+    const [complaint] = await db.select().from(complaints).where(eq(complaints.id, complaintId));
+    if (!complaint) throw new HttpError(404, 'Report not found');
+
+    const rows = await db
+      .select()
+      .from(supportMessages)
+      .where(eq(supportMessages.complaintId, complaintId))
+      .orderBy(asc(supportMessages.createdAt));
+
+    if (complaint.unreadForAdmin > 0) {
+      await db.update(complaints).set({ unreadForAdmin: 0 }).where(eq(complaints.id, complaintId));
+    }
+    res.json(rows.map(toSupportMessage));
+  }),
+);
+
+/**
+ * POST /admin/complaints/:id/messages — support replies to the filer.
+ *
+ * This is the half that makes the queue a conversation: the filer is notified
+ * so they know to come back, rather than having to poll a status field.
+ */
+router.post(
+  '/complaints/:id/messages',
+  asyncHandler(async (req, res) => {
+    const { body } = z.object({ body: z.string().min(1).max(2000) }).parse(req.body);
+    const db = getDb();
+    const complaintId = param(req, 'id');
+    const [complaint] = await db.select().from(complaints).where(eq(complaints.id, complaintId));
+    if (!complaint) throw new HttpError(404, 'Report not found');
+
+    const [author] = await db.select().from(users).where(eq(users.id, req.user!.id));
+    const authorName = author ? `${author.firstName} ${author.lastName}` : 'Eko Support';
+
+    const [row] = await db
+      .insert(supportMessages)
+      .values({
+        complaintId,
+        authorId: req.user!.id,
+        authorRole: 'admin',
+        authorName,
+        body,
+      })
+      .returning();
+
+    await db
+      .update(complaints)
+      .set({ lastMessageAt: new Date(), unreadForUser: complaint.unreadForUser + 1 })
+      .where(eq(complaints.id, complaintId));
+
+    await notify(complaint.userId, 'Support replied to your report', body.slice(0, 140));
+
+    res.status(201).json(toSupportMessage(row!));
   }),
 );
 
@@ -647,6 +878,24 @@ router.post(
       .where(eq(complaints.id, param(req, 'id')))
       .returning();
     if (!row) throw new HttpError(404, 'Report not found');
+
+    // The resolution note is the last thing support says, so it belongs in the
+    // transcript too — otherwise the thread stops mid-conversation and the
+    // closing explanation only exists on a separate status field.
+    if (resolutionNote) {
+      const [author] = await db.select().from(users).where(eq(users.id, req.user!.id));
+      await db.insert(supportMessages).values({
+        complaintId: row.id,
+        authorId: req.user!.id,
+        authorRole: 'admin',
+        authorName: author ? `${author.firstName} ${author.lastName}` : 'Eko Support',
+        body: resolutionNote,
+      });
+      await db
+        .update(complaints)
+        .set({ lastMessageAt: new Date(), unreadForUser: row.unreadForUser + 1 })
+        .where(eq(complaints.id, row.id));
+    }
 
     await notify(
       row.userId,

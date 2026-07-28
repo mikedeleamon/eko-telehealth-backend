@@ -11,6 +11,7 @@
  *   Admin    admin@ekotelehealth.com
  */
 import 'dotenv/config';
+import { eq } from 'drizzle-orm';
 import { closeDb, getDb } from './client';
 import * as s from './schema';
 import { hashPassword } from '../lib/password';
@@ -72,6 +73,7 @@ async function seed() {
     .returning();
   const userByEmail = Object.fromEntries(insertedUsers.map((u) => [u.email, u] as const));
   const martin = userByEmail['martin@ekotelehealth.com'];
+  const adminUser = userByEmail['admin@ekotelehealth.com'];
   const amaraUser = userByEmail['a.okafor@ekotelehealth.com'];
   const chineduUser = userByEmail['c.eze@ekotelehealth.com'];
   const ngozi = userByEmail['ngozi.n@gmail.com'];
@@ -314,6 +316,39 @@ async function seed() {
       resolvedAt: new Date('2026-07-12T15:00:00Z'),
     },
   ]);
+
+  // A worked support thread on the open billing report, so the conversation
+  // view has something real to render. The unread counter is left on the admin
+  // side: the patient's last message is the one waiting for a reply.
+  const [billingReport] = await db
+    .select()
+    .from(s.complaints)
+    .where(eq(s.complaints.subject, 'Charged twice for the same visit'));
+  if (billingReport) {
+    console.log('Seeding support thread…');
+    await db.insert(s.supportMessages).values([
+      {
+        complaintId: billingReport.id,
+        authorId: adminUser.id,
+        authorRole: 'admin',
+        authorName: `${adminUser.firstName} ${adminUser.lastName}`,
+        body: 'Thanks for flagging this — I can see two authorisations against your card for Jul 18. Checking with our payment provider now.',
+        createdAt: new Date('2026-07-19T14:10:00Z'),
+      },
+      {
+        complaintId: billingReport.id,
+        authorId: martin.id,
+        authorRole: 'user',
+        authorName: `${martin.firstName} ${martin.lastName}`,
+        body: 'Thank you. Only one visit actually happened, so the second one should not be there.',
+        createdAt: new Date('2026-07-19T15:02:00Z'),
+      },
+    ]);
+    await db
+      .update(s.complaints)
+      .set({ lastMessageAt: new Date('2026-07-19T15:02:00Z'), unreadForAdmin: 1 })
+      .where(eq(s.complaints.id, billingReport.id));
+  }
 
   console.log('\nSeed complete. Demo logins (password: Password123!):');
   console.log('  Patient  martin@ekotelehealth.com');

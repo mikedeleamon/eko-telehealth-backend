@@ -1,12 +1,14 @@
 import { Router } from 'express';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
 import {
   agendaItems,
   appointments,
   biometrics,
+  dependents,
   doctors,
+  documents,
   earningsLedger,
   labs,
   medicalNotes,
@@ -17,6 +19,7 @@ import {
   rosterPatients,
   users,
   type BiometricsRow,
+  type DocumentRow,
   type EarningsLedgerRow,
   type LabRow,
   type MedicalNoteRow,
@@ -32,8 +35,9 @@ import { auditAccess } from '../middleware/audit';
 import { requireAuth, requireAccountType } from '../middleware/auth';
 import { getDoctorAvailability, setDoctorAvailability } from '../services/availability';
 import { createAndDispatchPayout } from '../services/payouts';
+import { bucketKey, bucketLabel, bucketsIn, pctChange, resolveRange } from '../services/revenue';
 import { notify } from '../services/notify';
-import { toAppointment } from './appointments';
+import { patientNameFor, patientNamesFor, toAppointment } from './appointments';
 import { capabilitiesFor } from '../lib/providerCapabilities';
 
 const router = Router();
@@ -91,6 +95,34 @@ async function resolvePatientId(rosterId: string): Promise<string> {
 }
 
 /**
+ * Resolve dependent names for a batch of clinical rows in one query — the
+ * same shape as pharmacyNamesFor below, so an N-row list doesn't become N+1
+ * lookups just to show "for Chidi" instead of a bare id.
+ */
+export async function dependentNamesFor(ids: (string | null | undefined)[]): Promise<Map<string, string>> {
+  const uniq = [...new Set(ids.filter((id): id is string => !!id))];
+  if (!uniq.length) return new Map();
+  const rows = await getDb().select().from(dependents).where(inArray(dependents.id, uniq));
+  return new Map(rows.map((d) => [d.id, `${d.firstName} ${d.lastName}`.trim()]));
+}
+
+/**
+ * Validate that `dependentId` actually belongs to `patientId` (a real account,
+ * not a roster id) before letting a doctor tag a clinical record with it — a
+ * doctor should not be able to attribute a record to someone else's dependent
+ * by guessing an id. Mirrors the ownership check in POST /appointments,
+ * checked against the resolved patient rather than req.user since the caller
+ * here is the doctor, not the account holder.
+ */
+export async function ownedDependent(patientId: string, dependentId: string): Promise<void> {
+  const [dep] = await getDb()
+    .select()
+    .from(dependents)
+    .where(and(eq(dependents.id, dependentId), eq(dependents.userId, patientId)));
+  if (!dep) throw new HttpError(404, 'Dependent not found');
+}
+
+/**
  * Load an appointment that belongs to the signed-in doctor's practice.
  * Ownership is enforced here so accept/decline can never touch someone
  * else's appointment.
@@ -117,6 +149,22 @@ router.get(
       ? await db.select().from(rosterPatients).where(eq(rosterPatients.doctorId, docId))
       : await db.select().from(rosterPatients);
 
+    // Roster entries linked to a real account (rosterPatients.userId — set by
+    // resolvePatientId once a name match succeeds) may have their own
+    // dependents; surfaced here so the prescribe/lab-add screens can offer
+    // "who is this for" instead of always attributing to the account holder.
+    // Unlinked rows (no real account yet) can't have dependents to show.
+    const linkedIds = [...new Set(rows.map((p) => p.userId).filter((id): id is string => !!id))];
+    const depRows = linkedIds.length
+      ? await db.select().from(dependents).where(inArray(dependents.userId, linkedIds))
+      : [];
+    const depsByUser = new Map<string, { id: string; firstName: string; lastName: string }[]>();
+    for (const d of depRows) {
+      const list = depsByUser.get(d.userId) ?? [];
+      list.push({ id: d.id, firstName: d.firstName, lastName: d.lastName });
+      depsByUser.set(d.userId, list);
+    }
+
     res.json(
       rows.map((p) => ({
         id: p.id,
@@ -125,6 +173,12 @@ router.get(
         gender: p.gender,
         condition: p.condition,
         lastVisit: p.lastVisit,
+        dependents: p.userId ? (depsByUser.get(p.userId) ?? []) : [],
+        // The real account behind this roster entry, when linked. Roster ids
+        // and user ids are separate spaces (see rosterPatients.userId), so
+        // this is the only way to match a roster patient to their own
+        // appointments — which starting a call requires.
+        userId: p.userId ?? undefined,
       })),
     );
   }),
@@ -286,7 +340,21 @@ router.get(
       : [];
     const nameById = new Map(patients.map((p) => [p.id, `${p.firstName} ${p.lastName}`]));
 
-    res.json(rows.map((r) => ({ ...toAppointment(r), doctor: nameById.get(r.patientId) ?? 'Patient' })));
+    // `doctor` is the counterparty label — the account the doctor deals with.
+    // `patientName` is who the visit is actually FOR, which differs on a proxy
+    // booking (the dependent, not the account holder who booked it).
+    const patientNames = await patientNamesFor(rows);
+    res.json(
+      rows.map((r) => ({
+        ...toAppointment(r, patientNames.get(r.id)),
+        doctor: nameById.get(r.patientId) ?? 'Patient',
+        // The account this visit belongs to. Doctor-scoped only, and the
+        // Appointment contract has always documented it as required here —
+        // without it a schedule entry can only be matched to a patient by
+        // display name, and starting a call needs an exact match.
+        patientId: r.patientId,
+      })),
+    );
   }),
 );
 
@@ -315,7 +383,7 @@ router.post(
       'Appointment Accepted — Payment Required',
       `${existing.doctorName} accepted your ${existing.date} ${existing.time} request. Pay ${existing.fee ?? 'the fee'} to confirm it.`,
     );
-    res.json(toAppointment(row!));
+    res.json(toAppointment(row!, await patientNameFor(row!)));
   }),
 );
 
@@ -348,7 +416,7 @@ router.post(
       'Marked as No-Show',
       `You were marked as not attending your ${existing.date} ${existing.time} appointment with ${existing.doctorName}.`,
     );
-    res.json(toAppointment(row!));
+    res.json(toAppointment(row!, await patientNameFor(row!)));
   }),
 );
 
@@ -386,10 +454,31 @@ router.get(
 
 // ── Medical notes (SOAP records) ────────────────────────────────────────────
 
-function toNote(n: MedicalNoteRow) {
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Best-effort: if `appointmentId` is a real appointments row booked for a
+ * dependent, return that dependent's id so a note can be tagged automatically
+ * — no field on the authoring form, no provider UI change. `appointmentId` on
+ * a note is free text with no FK (see medicalNotes.appointmentId), so this
+ * silently returns null for anything that isn't a real appointment id rather
+ * than throwing.
+ */
+async function dependentIdForAppointment(appointmentId: string): Promise<string | null> {
+  if (!UUID_RE.test(appointmentId)) return null;
+  const [appt] = await getDb().select().from(appointments).where(eq(appointments.id, appointmentId));
+  return appt?.dependentId ?? null;
+}
+
+function toNote(n: MedicalNoteRow, dependentName?: string) {
   return {
     id: n.id,
     patientId: n.patientId,
+    // Set only when this note documents the account holder's dependent's
+    // visit — derived from the linked appointment at write time, never asked
+    // for on the authoring form.
+    dependentId: n.dependentId ?? undefined,
+    dependentName,
     appointmentId: n.appointmentId,
     date: n.date,
     visitType: n.visitType ?? undefined,
@@ -441,7 +530,8 @@ router.get(
       .where(eq(medicalNotes.patientId, patientId))
       .orderBy(desc(medicalNotes.createdAt));
     const visible = rows.filter((n) => n.status === 'final' || (myDocId && n.doctorId === myDocId));
-    res.json(visible.map(toNote));
+    const depNames = await dependentNamesFor(visible.map((n) => n.dependentId));
+    res.json(visible.map((n) => toNote(n, n.dependentId ? depNames.get(n.dependentId) : undefined)));
   }),
 );
 
@@ -458,10 +548,12 @@ router.post(
     const docId = await doctorIdFor(req.user!.id);
     const [doc] = docId ? await db.select().from(doctors).where(eq(doctors.id, docId)) : [];
     const patientId = await resolvePatientId(param(req, 'patientId'));
+    const dependentId = await dependentIdForAppointment(input.appointmentId);
     const [row] = await db
       .insert(medicalNotes)
       .values({
         patientId,
+        dependentId,
         appointmentId: input.appointmentId,
         date: input.date,
         visitType: input.visitType ?? null,
@@ -478,7 +570,8 @@ router.post(
         status: input.status,
       })
       .returning();
-    res.status(201).json(toNote(row!));
+    const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
+    res.status(201).json(toNote(row!, depName));
   }),
 );
 
@@ -499,9 +592,14 @@ router.patch(
     if (!docId || existing.doctorId !== docId) throw new HttpError(404, 'Record not found');
     if (existing.status === 'final') throw new HttpError(409, 'A finalized record cannot be edited. Add an amendment instead.');
 
+    // Re-derive rather than reuse existing.dependentId: a draft can have its
+    // appointmentId corrected before finalizing, and the dependent tag should
+    // follow whichever appointment the note actually documents.
+    const dependentId = await dependentIdForAppointment(input.appointmentId);
     const [row] = await db
       .update(medicalNotes)
       .set({
+        dependentId,
         appointmentId: input.appointmentId,
         date: input.date,
         visitType: input.visitType ?? null,
@@ -517,7 +615,8 @@ router.patch(
       })
       .where(eq(medicalNotes.id, existing.id))
       .returning();
-    res.json(toNote(row!));
+    const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
+    res.json(toNote(row!, depName));
   }),
 );
 
@@ -547,17 +646,22 @@ router.post(
       .set({ amendments: [...(existing.amendments ?? []), amendment], updatedAt: new Date() })
       .where(eq(medicalNotes.id, existing.id))
       .returning();
-    res.json(toNote(row!));
+    const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
+    res.json(toNote(row!, depName));
   }),
 );
 
 // ── Prescriptions ───────────────────────────────────────────────────────────
 
 /** Map a prescription row to the client shape. */
-export function toPrescription(p: PrescriptionRow, pharmacyName?: string) {
+export function toPrescription(p: PrescriptionRow, pharmacyName?: string, dependentName?: string) {
   return {
     id: p.id,
     patientId: p.patientId,
+    // Set only when this prescription is for the account holder's dependent —
+    // see schema.ts's dependentId doc comment on this table.
+    dependentId: p.dependentId ?? undefined,
+    dependentName,
     drug: p.drug,
     strength: p.strength,
     form: p.form,
@@ -608,7 +712,16 @@ router.get(
       .where(eq(prescriptions.patientId, patientId))
       .orderBy(desc(prescriptions.createdAt));
     const names = await pharmacyNamesFor(rows);
-    res.json(rows.map((r) => toPrescription(r, r.pharmacyId ? names.get(r.pharmacyId) : undefined)));
+    const depNames = await dependentNamesFor(rows.map((r) => r.dependentId));
+    res.json(
+      rows.map((r) =>
+        toPrescription(
+          r,
+          r.pharmacyId ? names.get(r.pharmacyId) : undefined,
+          r.dependentId ? depNames.get(r.dependentId) : undefined,
+        ),
+      ),
+    );
   }),
 );
 
@@ -634,6 +747,8 @@ router.post(
         instructions: z.string().max(500).optional(),
         /** Refer straight to a directory pharmacy at prescribe time (Batch 4). */
         pharmacyId: z.string().uuid().optional(),
+        /** This prescription is for the patient's dependent, not the patient themselves. */
+        dependentId: z.string().uuid().optional(),
       })
       .parse(req.body);
 
@@ -646,6 +761,7 @@ router.post(
     const doctorName = doc?.name ?? `${req.user!.email}`;
     const datePrescribed = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     const patientId = await resolvePatientId(param(req, 'patientId'));
+    if (input.dependentId) await ownedDependent(patientId, input.dependentId);
 
     const [row] = await db
       .insert(prescriptions)
@@ -663,7 +779,8 @@ router.post(
       })
       .returning();
     const names = await pharmacyNamesFor([row!]);
-    res.status(201).json(toPrescription(row!, row!.pharmacyId ? names.get(row!.pharmacyId) : undefined));
+    const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
+    res.status(201).json(toPrescription(row!, row!.pharmacyId ? names.get(row!.pharmacyId) : undefined, depName));
   }),
 );
 
@@ -726,7 +843,8 @@ router.post(
       'Prescription Sent to Pharmacy',
       `Your ${existing.drug} prescription was sent to ${pharmacy.name}.`,
     );
-    res.json(toPrescription(row!, pharmacy.name));
+    const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
+    res.json(toPrescription(row!, pharmacy.name, depName));
   }),
 );
 
@@ -739,10 +857,12 @@ function labAttachmentUrl(key: string | null): string | null {
   return base ? `${base.replace(/\/$/, '')}/${key}` : key;
 }
 
-export function toLab(l: LabRow) {
+export function toLab(l: LabRow, dependentName?: string) {
   return {
     id: l.id,
     patientId: l.patientId,
+    dependentId: l.dependentId ?? undefined,
+    dependentName,
     testName: l.testName,
     loincCode: l.loincCode ?? undefined,
     specimen: l.specimen,
@@ -779,6 +899,12 @@ export const labInputSchema = z.object({
   notes: z.string().max(1000).optional(),
   attachmentKey: z.string().max(300).optional(),
   attachmentName: z.string().max(200).optional(),
+  /**
+   * This result is the account holder's DEPENDENT's, not their own. Shared
+   * across both surfaces this schema serves; each caller is responsible for
+   * validating ownership before insertLab is called (see ownedDependent).
+   */
+  dependentId: z.string().uuid().optional(),
 });
 
 /** Insert a lab for the given patient id (roster id or user id). */
@@ -787,6 +913,7 @@ export async function insertLab(patientId: string, input: z.infer<typeof labInpu
     .insert(labs)
     .values({
       patientId,
+      dependentId: input.dependentId ?? null,
       testName: input.testName,
       loincCode: input.loincCode ?? null,
       specimen: input.specimen,
@@ -818,7 +945,8 @@ router.get(
       .from(labs)
       .where(eq(labs.patientId, patientId))
       .orderBy(desc(labs.createdAt));
-    res.json(rows.map(toLab));
+    const depNames = await dependentNamesFor(rows.map((r) => r.dependentId));
+    res.json(rows.map((r) => toLab(r, r.dependentId ? depNames.get(r.dependentId) : undefined)));
   }),
 );
 
@@ -835,8 +963,10 @@ router.post(
       throw new HttpError(403, `${doc.providerType}s aren't able to order labs.`);
     }
     const patientId = await resolvePatientId(param(req, 'patientId'));
+    if (input.dependentId) await ownedDependent(patientId, input.dependentId);
     const row = await insertLab(patientId, input);
-    res.status(201).json(toLab(row));
+    const depName = row.dependentId ? (await dependentNamesFor([row.dependentId])).get(row.dependentId) : undefined;
+    res.status(201).json(toLab(row, depName));
   }),
 );
 
@@ -852,6 +982,56 @@ router.delete(
       .returning();
     if (!row) throw new HttpError(404, 'Lab result not found');
     res.json({ ok: true });
+  }),
+);
+
+// ── Patient condition uploads (SOW 1.6) ─────────────────────────────────────
+
+/** Build the client's `url` from the stored R2 key + public base, when set. */
+function documentUrl(storageKey: string | null): string | null {
+  if (!storageKey) return null;
+  const base = env.r2.publicBaseUrl;
+  return base ? `${base.replace(/\/$/, '')}/${storageKey}` : storageKey;
+}
+
+/** Shared by the owner's view (/me/documents) and the provider's read below. */
+export function toDocument(d: DocumentRow) {
+  return {
+    id: d.id,
+    name: d.name,
+    category: d.category,
+    fileName: d.fileName,
+    mimeType: d.mimeType,
+    sizeBytes: d.sizeBytes,
+    url: documentUrl(d.storageKey),
+    appointmentId: d.appointmentId,
+    description: d.description,
+    uploadedAt: d.uploadedAt,
+    createdAt: d.createdAt.toISOString(),
+  };
+}
+
+/**
+ * GET /practice/patients/:patientId/documents — pictures/documents of a
+ * condition the patient uploaded (SOW 1.6).
+ *
+ * Filtered to category 'condition' and nothing else. The `documents` table also
+ * holds identity and credential uploads — a government-ID scan, an insurance
+ * card — and those are the patient's own business; a treating provider has no
+ * clinical reason to see them, so they never leave the owner's own view. Read
+ * access is audit-logged like every other clinical record here.
+ */
+router.get(
+  '/patients/:patientId/documents',
+  auditAccess('document'),
+  asyncHandler(async (req, res) => {
+    const patientId = await resolvePatientId(param(req, 'patientId'));
+    const rows = await getDb()
+      .select()
+      .from(documents)
+      .where(and(eq(documents.userId, patientId), eq(documents.category, 'condition')))
+      .orderBy(desc(documents.createdAt));
+    res.json(rows.map(toDocument));
   }),
 );
 
@@ -879,7 +1059,7 @@ router.post(
         ? `${existing.doctorName} could not take your ${existing.date} request: ${reason}`
         : `${existing.doctorName} could not take your ${existing.date} ${existing.time} request.`,
     );
-    res.json(toAppointment(row!));
+    res.json(toAppointment(row!, await patientNameFor(row!)));
   }),
 );
 
@@ -934,6 +1114,102 @@ router.get(
     const db = getDb();
     const rows = await db.select().from(earningsLedger).where(eq(earningsLedger.doctorId, docId)).orderBy(desc(earningsLedger.createdAt));
     res.json(summarizeEarnings(rows));
+  }),
+);
+
+/**
+ * GET /practice/earnings/analysis — the provider's own revenue analysis
+ * (SOW/BRD 1.18), the provider-side counterpart of GET /admin/revenue.
+ *
+ * The wallet route above answers "what am I owed". This answers "how am I
+ * doing": earnings bucketed over a chosen range, the same-length preceding
+ * period to compare against, and a split by visit type. Withdrawals are
+ * reported alongside but never mixed into earnings — moving your own money to
+ * your bank is not income, and summing the two would double-count it.
+ *
+ * Only settled earnings count. A pending credit is not yet revenue, and
+ * including it would make the trend rewrite its own history as rows settle.
+ */
+router.get(
+  '/earnings/analysis',
+  asyncHandler(async (req, res) => {
+    const query = z
+      .object({
+        from: z.string().optional(),
+        to: z.string().optional(),
+        granularity: z.enum(['day', 'week', 'month']).optional(),
+      })
+      .parse(req.query);
+    const range = resolveRange(query);
+
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
+    const db = getDb();
+
+    const rows = await db
+      .select()
+      .from(earningsLedger)
+      .where(
+        and(
+          eq(earningsLedger.doctorId, docId),
+          gte(earningsLedger.createdAt, range.previousFrom),
+          lt(earningsLedger.createdAt, range.to),
+        ),
+      );
+
+    // Visit type per earning, resolved through the appointment the credit came
+    // from. Earnings with no linked appointment (legacy/seeded rows) are kept
+    // in the totals and bucketed as 'Unknown' rather than dropped.
+    const apptIds = [...new Set(rows.map((r) => r.appointmentId).filter((id): id is string => !!id))];
+    const visits = apptIds.length ? await db.select().from(appointments).where(inArray(appointments.id, apptIds)) : [];
+    const typeById = new Map(visits.map((v) => [v.id, v.type]));
+
+    const inRange = rows.filter((r) => r.createdAt >= range.from);
+    const inPrevious = rows.filter((r) => r.createdAt < range.from);
+    const settledEarnings = (list: typeof rows) => list.filter((r) => r.kind === 'earning' && r.status === 'settled');
+
+    const current = settledEarnings(inRange);
+    const previous = settledEarnings(inPrevious);
+    const earned = current.reduce((sum, r) => sum + r.amount, 0);
+    const previousEarned = previous.reduce((sum, r) => sum + r.amount, 0);
+    const withdrawn = inRange
+      .filter((r) => r.kind === 'withdrawal' && r.status !== 'failed')
+      .reduce((sum, r) => sum + r.amount, 0);
+
+    const series = new Map(bucketsIn(range).map((key) => [key, { earned: 0, visits: 0 }]));
+    const byVisitType = new Map<string, { earned: number; visits: number }>();
+    for (const r of current) {
+      const bucket = series.get(bucketKey(r.createdAt, range.granularity));
+      if (bucket) {
+        bucket.earned += r.amount;
+        bucket.visits += 1;
+      }
+      const type = (r.appointmentId && typeById.get(r.appointmentId)) || 'Unknown';
+      const t = byVisitType.get(type) ?? { earned: 0, visits: 0 };
+      byVisitType.set(type, { earned: t.earned + r.amount, visits: t.visits + 1 });
+    }
+
+    res.json({
+      range: {
+        from: range.from.toISOString(),
+        to: new Date(range.to.getTime() - 1).toISOString(),
+        granularity: range.granularity,
+      },
+      currency: 'NGN',
+      totals: {
+        earned,
+        withdrawn,
+        visits: current.length,
+        averagePerVisit: current.length ? Math.round(earned / current.length) : 0,
+      },
+      previous: {
+        earned: previousEarned,
+        visits: previous.length,
+        earnedChangePct: pctChange(earned, previousEarned),
+      },
+      series: [...series.entries()].map(([bucket, v]) => ({ bucket, label: bucketLabel(bucket, range.granularity), ...v })),
+      byVisitType: [...byVisitType.entries()].map(([type, v]) => ({ type, ...v })).sort((a, b) => b.earned - a.earned),
+    });
   }),
 );
 

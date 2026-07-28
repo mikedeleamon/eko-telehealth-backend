@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
 import {
@@ -9,6 +9,7 @@ import {
   documents,
   insuranceInfo,
   labs,
+  medicalNotes,
   payments,
   payoutMethods,
   pharmacies,
@@ -23,7 +24,19 @@ import {
 } from '../db/schema';
 import { env } from '../config/env';
 import { HttpError } from '../lib/errors';
-import { biometricsInputSchema, insertLab, labInputSchema, pharmacyNamesFor, toBiometrics, toLab, toPrescription, upsertBiometrics } from './practice';
+import {
+  biometricsInputSchema,
+  dependentNamesFor,
+  insertLab,
+  labInputSchema,
+  ownedDependent,
+  pharmacyNamesFor,
+  toBiometrics,
+  toDocument,
+  toLab,
+  toPrescription,
+  upsertBiometrics,
+} from './practice';
 import { asyncHandler, param } from '../lib/http';
 import { auditAccess } from '../middleware/audit';
 import { requireAuth } from '../middleware/auth';
@@ -341,38 +354,28 @@ router.put(
   }),
 );
 
-// ── Documents & Certifications ──────────────────────────────────────────────
+// ── Documents: provider credentials + patient condition uploads ─────────────
 
-/** Build the client's `url` from the stored R2 key + public base, when set. */
-function documentUrl(storageKey: string | null): string | null {
-  if (!storageKey) return null;
-  const base = env.r2.publicBaseUrl;
-  return base ? `${base.replace(/\/$/, '')}/${storageKey}` : storageKey;
-}
-
-function toDocument(d: DocumentRow) {
-  return {
-    id: d.id,
-    name: d.name,
-    category: d.category,
-    fileName: d.fileName,
-    mimeType: d.mimeType,
-    sizeBytes: d.sizeBytes,
-    url: documentUrl(d.storageKey),
-    uploadedAt: d.uploadedAt,
-    createdAt: d.createdAt.toISOString(),
-  };
-}
-
-/** GET /me/documents — the user's uploaded credentials, newest first. */
+/**
+ * GET /me/documents — the signed-in user's own uploads, newest first.
+ *
+ * Two populations share this route because they share an owner: a provider's
+ * credentials and a patient's condition photos (SOW 1.6). `?category=` narrows
+ * to one — the patient's My Health screen asks for 'condition', the provider's
+ * credential screen omits it and gets everything they uploaded.
+ */
 router.get(
   '/documents',
   auditAccess('document'),
   asyncHandler(async (req, res) => {
+    const { category } = z
+      .object({ category: z.enum(['license', 'certification', 'government-id', 'insurance', 'condition', 'other']).optional() })
+      .parse(req.query);
+
     const rows = await getDb()
       .select()
       .from(documents)
-      .where(eq(documents.userId, req.user!.id))
+      .where(category ? and(eq(documents.userId, req.user!.id), eq(documents.category, category)) : eq(documents.userId, req.user!.id))
       .orderBy(desc(documents.createdAt));
     res.json(rows.map(toDocument));
   }),
@@ -382,6 +385,11 @@ router.get(
  * POST /me/documents — record a document already uploaded to R2 via
  * /uploads/presign. The client sends the returned object key plus metadata;
  * the backend never sees the bytes.
+ *
+ * `appointmentId` (condition uploads only) links the file to a visit so the
+ * treating provider sees it in the context it was sent for. It's validated as
+ * the caller's own appointment: accepting any id would let a patient staple a
+ * photo onto someone else's consultation.
  */
 router.post(
   '/documents',
@@ -390,13 +398,20 @@ router.post(
     const input = z
       .object({
         name: z.string().min(1).max(120),
-        category: z.enum(['license', 'certification', 'government-id', 'insurance', 'other']),
+        category: z.enum(['license', 'certification', 'government-id', 'insurance', 'condition', 'other']),
         fileName: z.string().min(1).max(200),
         mimeType: z.string().min(1).max(120),
         sizeBytes: z.number().int().nonnegative(),
         key: z.string().min(1).optional(),
+        appointmentId: z.string().uuid().optional(),
+        description: z.string().max(1000).optional(),
       })
       .parse(req.body);
+
+    if (input.appointmentId) {
+      const [visit] = await getDb().select().from(appointments).where(eq(appointments.id, input.appointmentId));
+      if (!visit || visit.patientId !== req.user!.id) throw new HttpError(404, 'Appointment not found');
+    }
 
     const uploadedAt = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     const [row] = await getDb()
@@ -409,6 +424,8 @@ router.post(
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
         storageKey: input.key ?? null,
+        appointmentId: input.appointmentId ?? null,
+        description: input.description?.trim() || null,
         uploadedAt,
       })
       .returning();
@@ -457,6 +474,11 @@ router.put(
  * GET /me/prescriptions — the signed-in patient's own medication record
  * (current + historical), read-only. Scoped to req.user.id; only a prescriber
  * can add to it (via /practice/patients/:id/prescriptions).
+ *
+ * Excludes anything tagged with a dependentId: those are a DEPENDENT's
+ * medications, not the account holder's own — see GET /me/dependents/:id/prescriptions.
+ * Without this filter, a proxy's own "current medications" list would include
+ * their child's amoxicillin as if it were their own.
  */
 router.get(
   '/prescriptions',
@@ -465,7 +487,7 @@ router.get(
     const rows = await getDb()
       .select()
       .from(prescriptions)
-      .where(eq(prescriptions.patientId, req.user!.id))
+      .where(and(eq(prescriptions.patientId, req.user!.id), isNull(prescriptions.dependentId)))
       .orderBy(desc(prescriptions.createdAt));
     // Resolve referred-pharmacy names in one query — a bare rows.map(toPrescription)
     // would hand Array.map's index in as the pharmacy name.
@@ -474,9 +496,102 @@ router.get(
   }),
 );
 
+/**
+ * GET /me/dependents/:id/prescriptions — the same self-view, scoped to one of
+ * the signed-in proxy's dependents instead of the account holder.
+ */
+router.get(
+  '/dependents/:id/prescriptions',
+  auditAccess('prescription'),
+  asyncHandler(async (req, res) => {
+    const dependentId = param(req, 'id');
+    await ownedDependent(req.user!.id, dependentId);
+    const rows = await getDb()
+      .select()
+      .from(prescriptions)
+      .where(and(eq(prescriptions.patientId, req.user!.id), eq(prescriptions.dependentId, dependentId)))
+      .orderBy(desc(prescriptions.createdAt));
+    const names = await pharmacyNamesFor(rows);
+    res.json(rows.map((r) => toPrescription(r, r.pharmacyId ? names.get(r.pharmacyId) : undefined)));
+  }),
+);
+
+/**
+ * Project a medical note down to the fields a non-clinician (the patient
+ * themselves, or a proxy standing in for their dependent) is allowed to see.
+ *
+ * Deliberately NOT the whole SOAP note. The reader sees the parts written to
+ * be acted on — why they came, what was diagnosed, and what to do next —
+ * while `subjective`, `objective`, `assessment` and the amendment trail stay
+ * provider-only. Those carry working clinical shorthand and provisional
+ * reasoning; exposing them changes how clinicians write notes, which is a
+ * decision to take deliberately rather than by leaving a field in a serializer.
+ */
+function toPatientVisitNote(n: typeof medicalNotes.$inferSelect) {
+  return {
+    id: n.id,
+    date: n.date,
+    visitType: n.visitType ?? undefined,
+    doctorName: n.doctorName,
+    doctorSpecialty: n.doctorSpecialty,
+    reason: n.reason,
+    primaryDiagnosis: n.primaryDiagnosis ?? undefined,
+    secondaryDiagnoses: n.secondaryDiagnoses ?? [],
+    plan: n.plan,
+    createdAt: n.createdAt.toISOString(),
+  };
+}
+
+/**
+ * GET /me/notes — the signed-in patient's own visit notes, read-only.
+ * Drafts are excluded outright: an unfinished note is not a record yet.
+ * Excludes anything tagged with a dependentId — see the /prescriptions note
+ * above on why records about someone else must not surface in a self view.
+ */
+router.get(
+  '/notes',
+  auditAccess('medical_note'),
+  asyncHandler(async (req, res) => {
+    const rows = await getDb()
+      .select()
+      .from(medicalNotes)
+      .where(
+        and(eq(medicalNotes.patientId, req.user!.id), eq(medicalNotes.status, 'final'), isNull(medicalNotes.dependentId)),
+      )
+      .orderBy(desc(medicalNotes.createdAt));
+    res.json(rows.map(toPatientVisitNote));
+  }),
+);
+
+/** GET /me/dependents/:id/notes — the same view, scoped to one dependent. */
+router.get(
+  '/dependents/:id/notes',
+  auditAccess('medical_note'),
+  asyncHandler(async (req, res) => {
+    const dependentId = param(req, 'id');
+    await ownedDependent(req.user!.id, dependentId);
+    const rows = await getDb()
+      .select()
+      .from(medicalNotes)
+      .where(
+        and(
+          eq(medicalNotes.patientId, req.user!.id),
+          eq(medicalNotes.dependentId, dependentId),
+          eq(medicalNotes.status, 'final'),
+        ),
+      )
+      .orderBy(desc(medicalNotes.createdAt));
+    res.json(rows.map(toPatientVisitNote));
+  }),
+);
+
 // ── Labs (patient self) ─────────────────────────────────────────────────────
 
-/** GET /me/labs — the signed-in patient's own lab results. */
+/**
+ * GET /me/labs — the signed-in patient's own lab results.
+ * Excludes anything tagged with a dependentId — see the /prescriptions note
+ * above on why records about someone else must not surface in a self view.
+ */
 router.get(
   '/labs',
   auditAccess('lab'),
@@ -484,20 +599,42 @@ router.get(
     const rows = await getDb()
       .select()
       .from(labs)
-      .where(eq(labs.patientId, req.user!.id))
+      .where(and(eq(labs.patientId, req.user!.id), isNull(labs.dependentId)))
       .orderBy(desc(labs.createdAt));
-    res.json(rows.map(toLab));
+    res.json(rows.map((r) => toLab(r)));
   }),
 );
 
-/** POST /me/labs — patient logs their own result (e.g. an outside test). */
+/** GET /me/dependents/:id/labs — the same self-view, scoped to one dependent. */
+router.get(
+  '/dependents/:id/labs',
+  auditAccess('lab'),
+  asyncHandler(async (req, res) => {
+    const dependentId = param(req, 'id');
+    await ownedDependent(req.user!.id, dependentId);
+    const rows = await getDb()
+      .select()
+      .from(labs)
+      .where(and(eq(labs.patientId, req.user!.id), eq(labs.dependentId, dependentId)))
+      .orderBy(desc(labs.createdAt));
+    res.json(rows.map((r) => toLab(r)));
+  }),
+);
+
+/**
+ * POST /me/labs — patient logs their own result (e.g. an outside test), or a
+ * proxy logs one for a dependent by including dependentId — validated against
+ * the caller's own dependents, so nobody can tag a result onto someone else's.
+ */
 router.post(
   '/labs',
   auditAccess('lab'),
   asyncHandler(async (req, res) => {
     const input = labInputSchema.parse(req.body);
+    if (input.dependentId) await ownedDependent(req.user!.id, input.dependentId);
     const row = await insertLab(req.user!.id, input);
-    res.status(201).json(toLab(row));
+    const depName = row.dependentId ? (await dependentNamesFor([row.dependentId])).get(row.dependentId) : undefined;
+    res.status(201).json(toLab(row, depName));
   }),
 );
 
