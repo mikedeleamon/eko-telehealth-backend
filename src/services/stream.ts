@@ -76,6 +76,15 @@ export async function ensureChannel(
 }
 
 /**
+ * Freeze or unfreeze a conversation's channel. A frozen channel rejects new
+ * messages from everyone but keeps its history, which is what a provider
+ * blocking a patient needs (client feedback, Dec 2026).
+ */
+export async function setChannelFrozen(channelId: string, frozen: boolean): Promise<void> {
+  await getServerClient().channel('messaging', channelId).updatePartial({ set: { frozen } });
+}
+
+/**
  * Overwrite the text of a message that already exists in Stream — used by the
  * anti-disintermediation filter to replace contact details after the fact.
  *

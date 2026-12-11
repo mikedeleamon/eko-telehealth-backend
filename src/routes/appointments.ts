@@ -4,10 +4,11 @@ import { z } from 'zod';
 import { getDb } from '../db/client';
 import { appointments, dependents, doctors, users, type AppointmentRow } from '../db/schema';
 import { HttpError } from '../lib/errors';
+import { BLOCKED_MESSAGE, isBlocked } from '../lib/blocks';
 import { asyncHandler, param } from '../lib/http';
 import { formatLagosClockTime, formatLagosDate } from '../lib/timezone';
 import { requireAuth } from '../middleware/auth';
-import { isSlotAvailable } from '../services/availability';
+import { findOpenSlot } from '../services/availability';
 import { notify } from '../services/notify';
 
 const router = Router();
@@ -31,12 +32,18 @@ export function toAppointment(a: AppointmentRow, patientName?: string) {
     date: a.date,
     time: a.time,
     startAt: a.startAt?.toISOString(),
+    /** How long the visit holds the doctor's time. Absent on rows booked before durations were stored. */
+    durationMinutes: a.durationMinutes ?? undefined,
     type: a.type,
     status: a.status,
     fee: a.fee ?? undefined,
     declineReason: a.declineReason ?? undefined,
     isPeerReview: a.isPeerReview,
     isCaseConference: a.isCaseConference,
+    /** Booked by the doctor rather than requested by the patient — it skipped approval. */
+    scheduledByDoctor: a.scheduledByDoctor,
+    /** The patient's answer to a doctor-scheduled visit; absent until they give one. */
+    patientResponse: a.patientResponse ?? undefined,
     // Which dependent this visit was booked for (proxy access) — undefined
     // when the account holder booked for themselves.
     dependentId: a.dependentId ?? undefined,
@@ -126,6 +133,7 @@ router.post(
     const db = getDb();
     const [doctor] = await db.select().from(doctors).where(eq(doctors.id, input.doctorId));
     if (!doctor) throw new HttpError(404, 'Doctor not found');
+    if (await isBlocked(doctor.id, req.user!.id)) throw new HttpError(403, BLOCKED_MESSAGE);
     // In-home care is an admin-granted privilege (task 2.3) — checked here,
     // not just hidden in the booking UI, so a request can't be forged past it.
     if (input.type === 'Home Visit' && !doctor.canProvideInHome) {
@@ -144,8 +152,10 @@ router.post(
 
     // Re-validated server-side against the doctor's real availability — a
     // hand-crafted request must not be able to book a time that was never a
-    // real generated slot (e.g. misaligned minutes, or one already taken).
-    if (!(await isSlotAvailable(doctor.id, startAt))) {
+    // real generated slot (e.g. misaligned minutes, one already taken, or one
+    // inside the doctor's blocked time).
+    const slot = await findOpenSlot(doctor.id, startAt);
+    if (!slot) {
       throw new HttpError(409, 'This time is no longer available. Please pick another slot.');
     }
 
@@ -164,6 +174,7 @@ router.post(
           date,
           time,
           startAt,
+          durationMinutes: slot.durationMinutes,
           type: input.type,
           reason: input.reason,
           dependentId: input.dependentId,
@@ -176,7 +187,7 @@ router.post(
     } catch (err) {
       // The partial unique index (migrations/0013) is the race-condition
       // backstop for two requests landing on the same slot in the same
-      // instant — isSlotAvailable() above already caught the common case.
+      // instant — findOpenSlot() above already caught the common case.
       if ((err as { code?: string }).code === '23505') {
         throw new HttpError(409, 'This slot was just booked — pick another.');
       }
@@ -230,6 +241,76 @@ router.post(
       .where(eq(appointments.id, existing.id))
       .returning();
 
+    res.json(toAppointment(row!, await patientNameFor(row!)));
+  }),
+);
+
+/** In-app notification to the doctor a visit belongs to, when they have an account. */
+async function notifyDoctorOf(row: AppointmentRow, title: string, body: string): Promise<void> {
+  if (!row.doctorId) return;
+  const [doctor] = await getDb().select().from(doctors).where(eq(doctors.id, row.doctorId));
+  if (doctor?.userId) await notify(doctor.userId, title, body);
+}
+
+/**
+ * The patient's own doctor-scheduled visit that is still waiting on their
+ * answer. Accept and decline share every precondition, so they share this.
+ */
+async function unansweredScheduledVisit(appointmentId: string, patientId: string): Promise<AppointmentRow> {
+  const [existing] = await getDb()
+    .select()
+    .from(appointments)
+    .where(and(eq(appointments.id, appointmentId), eq(appointments.patientId, patientId)));
+  if (!existing) throw new HttpError(404, 'Appointment not found');
+  if (!existing.scheduledByDoctor) {
+    throw new HttpError(409, 'Only a visit your doctor scheduled for you needs accepting.');
+  }
+  if (existing.status !== 'pending_payment' || existing.patientResponse) {
+    throw new HttpError(409, `This appointment has already been answered (it is ${existing.status}).`);
+  }
+  return existing;
+}
+
+/**
+ * POST /appointments/:id/accept — the patient agrees to a visit their doctor
+ * scheduled for them (client feedback, Dec 2026). Payment is the next step;
+ * POST /payments/intent refuses a doctor-scheduled visit until this is done,
+ * so paying never silently stands in for agreeing.
+ */
+router.post(
+  '/:id/accept',
+  asyncHandler(async (req, res) => {
+    const existing = await unansweredScheduledVisit(param(req, 'id'), req.user!.id);
+    const [row] = await getDb()
+      .update(appointments)
+      .set({ patientResponse: 'accepted' })
+      .where(eq(appointments.id, existing.id))
+      .returning();
+    await notifyDoctorOf(row!, 'Appointment Accepted', `Your patient accepted the ${row!.date} ${row!.time} appointment. Payment is next.`);
+    res.json(toAppointment(row!, await patientNameFor(row!)));
+  }),
+);
+
+/**
+ * POST /appointments/:id/decline — the patient turns down a visit their
+ * doctor scheduled for them. Ends as 'declined' with patientResponse
+ * 'declined', which is how the app tells it apart from a doctor declining.
+ */
+router.post(
+  '/:id/decline',
+  asyncHandler(async (req, res) => {
+    const { reason } = z.object({ reason: z.string().trim().max(500).optional() }).parse(req.body ?? {});
+    const existing = await unansweredScheduledVisit(param(req, 'id'), req.user!.id);
+    const [row] = await getDb()
+      .update(appointments)
+      .set({ patientResponse: 'declined', status: 'declined', declineReason: reason || null })
+      .where(eq(appointments.id, existing.id))
+      .returning();
+    await notifyDoctorOf(
+      row!,
+      'Appointment Declined',
+      `Your patient declined the ${row!.date} ${row!.time} appointment${reason ? `: ${reason}` : '.'}`,
+    );
     res.json(toAppointment(row!, await patientNameFor(row!)));
   }),
 );

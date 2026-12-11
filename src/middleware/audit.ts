@@ -3,7 +3,7 @@ import { getDb } from '../db/client';
 import { auditLog } from '../db/schema';
 
 type AuditAction = 'read' | 'create' | 'update' | 'delete';
-type AuditResourceType = 'document' | 'prescription' | 'lab' | 'medical_note';
+type AuditResourceType = 'document' | 'prescription' | 'lab' | 'medical_note' | 'patient_condition' | 'patient_block';
 
 const METHOD_ACTIONS: Record<string, AuditAction> = {
   GET: 'read',
@@ -23,7 +23,7 @@ function optionalParam(req: Request, name: string): string | undefined {
  * Records who accessed a clinical record and when — attach directly on each
  * medical_notes/prescriptions/labs/documents route (after requireAuth), not
  * as a blanket prefix middleware, since /me and /practice both mix clinical
- * and non-clinical routes (pharmacy, settings, agenda, earnings, ...) that
+ * and non-clinical routes (pharmacy, settings, earnings, ...) that
  * shouldn't show up in an EMR audit trail.
  *
  * Logs on response finish so it captures the real status code, and never

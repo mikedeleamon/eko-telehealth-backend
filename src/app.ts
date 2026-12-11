@@ -19,6 +19,7 @@ import paymentRoutes from './routes/payments';
 import pharmacyRoutes from './routes/pharmacies';
 import practiceRoutes from './routes/practice';
 import providerRoutes from './routes/providers';
+import referenceRoutes from './routes/reference';
 import reviewRoutes from './routes/reviews';
 import uploadRoutes from './routes/uploads';
 import webhookRoutes from './routes/webhooks';
@@ -74,6 +75,7 @@ export function createApp() {
   app.use('/complaints', complaintRoutes);
   app.use('/currencies', currencyRoutes);
   app.use('/pharmacies', pharmacyRoutes);
+  app.use('/reference', referenceRoutes);
   app.use('/banks', bankRoutes);
   app.use('/content', contentRoutes);
   app.use('/uploads', uploadRoutes);

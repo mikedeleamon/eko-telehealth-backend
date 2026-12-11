@@ -16,6 +16,7 @@
     "db:generate": "drizzle-kit generate",
     "db:studio": "drizzle-kit studio",
     "db:seed": "tsx src/db/seed.ts",
+    "db:seed:icd10": "tsx scripts/seed-icd10.ts",
     "check:filter": "tsx src/lib/contactFilter.cases.ts"
   },
   "dependencies": {

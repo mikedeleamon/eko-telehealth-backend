@@ -6,7 +6,7 @@
  * keys, so the mobile app and admin console work unchanged. Run
  * `npm run db:push` to apply this to your Supabase database.
  */
-import { boolean, doublePrecision, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { boolean, doublePrecision, integer, jsonb, pgTable, primaryKey, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 
 /** An append-only addendum stored in medical_notes.amendments (jsonb array). */
 export interface NoteAmendment {
@@ -15,6 +15,24 @@ export interface NoteAmendment {
   authorId: string;
   authorName: string;
   createdAt: string;
+}
+
+/** Terminology a coded value came from. Only ICD-10-CM ships in v1. */
+export type CodeSystem = 'icd10cm';
+
+/**
+ * A diagnosis as recorded on a clinical record — mirrors the client's
+ * CodedDiagnosis (src/api/types.ts). `description` is copied at write time
+ * from icd10_codes and must never change when the reference table is later
+ * revised (see icd10Codes doc comment). `code` is optional: a diagnosis can
+ * be finalized uncoded.
+ */
+export interface CodedDiagnosis {
+  code?: string;
+  description: string;
+  label?: string;
+  codeSystem?: CodeSystem;
+  status?: 'confirmed' | 'provisional' | 'ruled_out';
 }
 
 export const users = pgTable('users', {
@@ -67,6 +85,15 @@ export const users = pgTable('users', {
   govIdStatus: text('gov_id_status').$type<'none' | 'pending' | 'verified' | 'rejected'>().notNull().default('none'),
   govIdKey: text('gov_id_key'),
   govIdFileName: text('gov_id_file_name'),
+  /**
+   * R2 object key for this account holder's own profile photo (self-service,
+   * PATCH /auth/me), resolved to a URL the same way govIdKey is (see
+   * govIdUrl in routes/auth.ts). For a Doctor/Provider account this is kept
+   * in sync onto `doctors.avatar` at write time — that column is what
+   * patients actually see when browsing, so there is deliberately no
+   * separate "provider avatar" upload flow to keep in sync by hand.
+   */
+  avatar: text('avatar'),
   joinedAt: timestamp('joined_at', { withTimezone: true }).defaultNow().notNull(),
   /**
    * Languages this account holder speaks (task 2.5) — personal, editable
@@ -89,6 +116,16 @@ export const users = pgTable('users', {
    * and password reset already use.
    */
   twoFactorEnabled: boolean('two_factor_enabled').notNull().default(false),
+  /**
+   * Self-reported "About Me" details (client feedback, Dec 2026), editable
+   * from the patient's profile via PATCH /auth/me. Free text; dateOfBirth is
+   * DD-MM-YYYY, the same convention dependents.dob uses. Blood type, height
+   * and weight are NOT here — they're vitals, kept on `biometrics`.
+   */
+  dateOfBirth: text('date_of_birth'),
+  address: text('address'),
+  eyeColor: text('eye_color'),
+  hairColor: text('hair_color'),
 });
 
 export const doctors = pgTable('doctors', {
@@ -116,8 +153,9 @@ export const doctors = pgTable('doctors', {
    * Languages this provider consults in (task 2.5) — what FilterScreen's
    * language chips actually search against. Captured once at application
    * (providerApplications.spokenLanguages) and carried onto this row on
-   * approval, same as specialty/fee/location — there's no self-service edit
-   * after that, consistent with those other fields.
+   * approval. Since Dec 2026 the provider can also edit this and `specialty`
+   * from Edit Profile (PATCH /auth/me keeps this row in step); fee and
+   * location stay admin-managed.
    */
   spokenLanguages: jsonb('spoken_languages').$type<string[]>().notNull().default([]),
   /**
@@ -130,6 +168,17 @@ export const doctors = pgTable('doctors', {
    * Batch 3 scoping memo's 3-way domain split).
    */
   providerType: text('provider_type').$type<'Doctor' | 'Nurse' | 'Therapist'>().notNull().default('Doctor'),
+  /**
+   * Profile stats shown on DoctorOverviewScreen ("X patients", "Y years
+   * experience") — previously hardcoded client-side placeholders (10K / 3
+   * Years) for every provider regardless of who they actually were.
+   * Self-reported at application time, admin-editable afterward via the same
+   * narrow PATCH /admin/doctors/:id this table's other admin-managed fields
+   * (canProvideInHome) already use — not a computed/derived count, since
+   * "patients treated" has no real ledger to derive it from.
+   */
+  patientCount: integer('patient_count').notNull().default(0),
+  yearsExperience: integer('years_experience').notNull().default(0),
 });
 
 /**
@@ -151,6 +200,34 @@ export const doctorAvailability = pgTable('doctor_availability', {
   startMinute: integer('start_minute').notNull(),
   endMinute: integer('end_minute').notNull(),
   slotMinutes: integer('slot_minutes').notNull().default(60),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * Date-specific blocked time ("block out availability") — the exception layer
+ * on top of the recurring weekly hours above. A vacation, a conference, a
+ * long lunch: getAvailableSlots subtracts any overlapping row, so nobody can
+ * book into it.
+ *
+ * Stored as a real [startAt, endAt) instant range rather than date + minutes,
+ * so a multi-day block is one row and overlap is a plain range comparison.
+ * `allDay` only records how the doctor entered it (whole Lagos days vs a time
+ * window), for display — the range is the source of truth either way.
+ *
+ * Blocking never touches appointments already booked inside the window: some
+ * are paid, and there's no refund or doctor-side cancellation path yet. The
+ * create route reports them back as conflicts instead.
+ */
+export const doctorTimeOff = pgTable('doctor_time_off', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  doctorId: uuid('doctor_id')
+    .references(() => doctors.id)
+    .notNull(),
+  startAt: timestamp('start_at', { withTimezone: true }).notNull(),
+  endAt: timestamp('end_at', { withTimezone: true }).notNull(),
+  allDay: boolean('all_day').notNull().default(false),
+  /** Optional, doctor-facing only ("Vacation", "Conference") — never shown to patients. */
+  reason: text('reason'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -177,14 +254,35 @@ export const appointments = pgTable('appointments', {
    * simply excluded from slot-collision checks. Every new booking sets this.
    */
   startAt: timestamp('start_at', { withTimezone: true }),
+  /**
+   * How long the visit holds the doctor's time, from `startAt`. Set at booking
+   * from the availability block the slot came from (a doctor-scheduled visit
+   * may span several consecutive slots). Nullable for rows booked before this
+   * existed — slot math falls back to the generating block's slot length.
+   */
+  durationMinutes: integer('duration_minutes'),
   type: text('type').$type<'Video Visit' | 'Clinic Visit' | 'Home Visit'>().notNull(),
+  /**
+   * The doctor booked this for the patient (POST /practice/appointments)
+   * rather than the patient requesting it. Such a visit skips approval and
+   * starts at 'pending_payment' — the patient paying is what confirms it.
+   */
+  scheduledByDoctor: boolean('scheduled_by_doctor').notNull().default(false),
+  /**
+   * The patient's answer to a doctor-scheduled visit (client feedback, Dec
+   * 2026): they must explicitly accept before paying, and may decline. NULL
+   * means not answered yet — and is the only value a patient-requested visit
+   * ever has, since asking for it already was the acceptance.
+   */
+  patientResponse: text('patient_response').$type<'accepted' | 'declined'>(),
   /**
    * Booking lifecycle:
    *   pending_approval → the doctor has not accepted yet (initial state)
-   *   pending_payment  → accepted; awaiting the patient's payment
+   *   pending_payment  → accepted (or doctor-scheduled); awaiting the patient's payment
    *   upcoming         → paid + confirmed (set only by a verified payment webhook)
    *   checked_in       → the patient marked themselves present/ready ahead of the visit
-   *   declined         → the doctor rejected the request
+   *   declined         → the doctor rejected the request, or the patient
+   *                      declined a doctor-scheduled visit (patientResponse)
    *   cancelled        → the patient cancelled
    *   no_show          → the doctor marked the patient as not attending
    *   past             → the visit happened
@@ -270,6 +368,15 @@ export const messages = pgTable('messages', {
    * participant.
    */
   originalText: text('original_text'),
+  /**
+   * A single image/file attachment (Stream supports multiple per message; we
+   * only ever send one from this client, so one flat set of columns is
+   * enough — no need for a child table). Populated from the Stream webhook's
+   * `message.attachments[0]`. All null for a text-only message.
+   */
+  attachmentUrl: text('attachment_url'),
+  attachmentName: text('attachment_name'),
+  attachmentType: text('attachment_type').$type<'image' | 'file'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -303,19 +410,6 @@ export const rosterPatients = pgTable('roster_patients', {
    * resolvePatientId in routes/practice.ts.
    */
   userId: uuid('user_id').references(() => users.id),
-});
-
-/** Doctor-side agenda rows (GET /practice/agenda). */
-export const agendaItems = pgTable('agenda_items', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  doctorId: uuid('doctor_id')
-    .references(() => doctors.id)
-    .notNull(),
-  name: text('name').notNull(),
-  type: text('type').notNull(),
-  time: text('time').notNull(),
-  status: text('status').$type<'confirmed' | 'cancelled' | 'rescheduled' | 'pending'>().notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 export const payments = pgTable('payments', {
@@ -619,6 +713,10 @@ export const pharmacies = pgTable('pharmacies', {
   userId: uuid('user_id').references(() => users.id),
   name: text('name').notNull(),
   address: text('address').notNull(),
+  /** Phone + email are how Nigerian pharmacies are reached (client, Dec 2026). */
+  phone: text('phone').notNull().default(''),
+  email: text('email'),
+  /** Legacy, superseded by `phone`. Kept so no data is dropped; no longer written. */
   fax: text('fax').notNull().default(''),
   active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -670,7 +768,7 @@ export const complaints = pgTable('complaints', {
     .notNull(),
   authorName: text('author_name').notNull(),
   accountType: text('account_type').$type<'Patient' | 'Doctor' | 'Provider'>().notNull(),
-  category: text('category').$type<'billing' | 'appointment' | 'provider' | 'technical' | 'other'>().notNull(),
+  category: text('category').$type<'complaint' | 'billing' | 'appointment' | 'provider' | 'vendor' | 'technical' | 'other'>().notNull(),
   subject: text('subject').notNull(),
   description: text('description').notNull(),
   /** The visit this concerns, if any — not collected by the current submit form, but here for a future "Report a problem" button on a specific appointment. */
@@ -793,10 +891,10 @@ export const insuranceInfo = pgTable('insurance_info', {
 /**
  * One preferred pharmacy per user (GET/PUT /me/pharmacy). Batch 3 Phase 3:
  * can now reference a real directory `pharmacies` row (in-network) instead
- * of only free text — `name`/`address`/`fax` stay as the out-of-network
+ * of only free text — `name`/`address`/`phone`/`email` stay as the out-of-network
  * fallback for a pharmacy that isn't in the directory, so a patient's own
  * pharmacy is never blocked on it being onboarded first. Exactly one of
- * `pharmacyId` or `address`+`fax` is set, enforced client-side (PUT /me/
+ * `pharmacyId` or `address`+`phone` is set, enforced client-side (PUT /me/
  * pharmacy accepts either shape) — not worth a DB constraint for a
  * single-row-per-user preference.
  */
@@ -809,6 +907,9 @@ export const pharmacyPreferences = pgTable('pharmacy_preferences', {
   pharmacyId: uuid('pharmacy_id').references(() => pharmacies.id),
   name: text('name'),
   address: text('address'),
+  phone: text('phone'),
+  email: text('email'),
+  /** Legacy, superseded by `phone`. Kept so no data is dropped; no longer written. */
   fax: text('fax'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -923,6 +1024,41 @@ export const biometrics = pgTable('biometrics', {
 });
 
 /**
+ * Audit trail for doctor edits to height, weight and BMI (client feedback,
+ * Dec 2026). The client wanted who, when and a required reason, because the
+ * reason ("lost weight", "first measurement was wrong") is what makes a
+ * changed number trustworthy. Same dual-space patientId rule as biometrics.
+ */
+export const vitalsChanges = pgTable('vitals_changes', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull(),
+  field: text('field').$type<'height' | 'weight' | 'bmi'>().notNull(),
+  oldValue: text('old_value'),
+  newValue: text('new_value'),
+  reason: text('reason').$type<'initial' | 'lost_weight' | 'gained_weight' | 'inaccurate' | 'other'>().notNull(),
+  note: text('note'),
+  changedByUserId: uuid('changed_by_user_id').references(() => users.id),
+  changedByName: text('changed_by_name').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * A provider blocking a patient account (client feedback, Dec 2026), for
+ * abusive patients. Blocks booking and starting conversations with that
+ * provider only; the patient can still use the rest of the platform.
+ */
+export const patientBlocks = pgTable(
+  'patient_blocks',
+  {
+    doctorId: uuid('doctor_id').notNull().references(() => doctors.id, { onDelete: 'cascade' }),
+    patientUserId: uuid('patient_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.doctorId, t.patientUserId] }) }),
+);
+
+/**
  * A prescription on a patient's medication record. `patientId` holds a roster
  * patient id when written by a doctor (practice routes) or a user id for a
  * patient's own record (/me/prescriptions) — two different id spaces, so no FK.
@@ -976,6 +1112,14 @@ export const prescriptions = pgTable('prescriptions', {
   fulfillmentNote: text('fulfillment_note'),
   /** When it was routed, for the pharmacy's own queue ordering. */
   referredAt: timestamp('referred_at', { withTimezone: true }),
+  /**
+   * How many times a pharmacy has marked this collected (client feedback,
+   * Dec 2026). The first fill doesn't use a refill; each later one does, so
+   * refills left = refills - max(0, fillCount - 1). When a fill leaves none,
+   * the prescription moves to 'completed' (shown as Inactive).
+   */
+  fillCount: integer('fill_count').notNull().default(0),
+  lastFilledAt: timestamp('last_filled_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -1009,6 +1153,40 @@ export const labs = pgTable('labs', {
 });
 
 /**
+ * ICD-10-CM reference data. Read-only to every client; written only by
+ * scripts/seed-icd10.ts. Not user data — no audit logging, no per-user scoping.
+ */
+export const icd10Codes = pgTable('icd10_codes', {
+  code: text('code').primaryKey(),
+  description: text('description').notNull(),
+  chapter: text('chapter'),
+  category: text('category'),
+  /** Leaf codes are billable; parent/header codes are not. */
+  isBillable: boolean('is_billable').notNull().default(true),
+  /** Lay terms folded into search: 'sore throat, head cold, chest infection'. */
+  synonyms: text('synonyms').notNull().default(''),
+  /** Set when a code is retired by an annual revision. Retired codes remain
+   *  readable (old notes reference them) but are excluded from search. */
+  retiredAt: timestamp('retired_at', { withTimezone: true }),
+});
+
+/**
+ * Per-provider code shortlist. `useCount` and `lastUsedAt` drive the recents
+ * ranking; `pinned` overrides it. Written on every note finalize.
+ */
+export const providerCodeFavorites = pgTable(
+  'provider_code_favorites',
+  {
+    doctorId: uuid('doctor_id').notNull().references(() => doctors.id, { onDelete: 'cascade' }),
+    code: text('code').notNull().references(() => icd10Codes.code),
+    useCount: integer('use_count').notNull().default(0),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }).defaultNow().notNull(),
+    pinned: boolean('pinned').notNull().default(false),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.doctorId, t.code] }) }),
+);
+
+/**
  * SOAP-format medical records, shared across a patient's treating doctors.
  * A 'final' record is immutable — corrections are appended to `amendments`,
  * never edited in place. A 'draft' record is still editable by its author.
@@ -1034,13 +1212,70 @@ export const medicalNotes = pgTable('medical_notes', {
   subjective: text('subjective').notNull().default(''),
   objective: text('objective').notNull().default(''),
   assessment: text('assessment').notNull().default(''),
-  primaryDiagnosis: text('primary_diagnosis'),
-  secondaryDiagnoses: jsonb('secondary_diagnoses').$type<string[]>().notNull().default([]),
+  primaryDiagnosis: jsonb('primary_diagnosis').$type<CodedDiagnosis | null>(),
+  secondaryDiagnoses: jsonb('secondary_diagnoses').$type<CodedDiagnosis[]>().notNull().default([]),
   plan: text('plan').notNull().default(''),
   status: text('status').$type<'draft' | 'final'>().notNull().default('final'),
   amendments: jsonb('amendments').$type<NoteAmendment[]>().notNull().default([]),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }),
+});
+
+/**
+ * Clinical status of an entry on the patient's problem list.
+ */
+export type ConditionStatus = 'active' | 'resolved' | 'inactive';
+
+/**
+ * The patient problem list — coded conditions that persist across visits, as
+ * opposed to a diagnosis recorded on one note. `patientId` holds a
+ * roster-patient id (no FK), matching medicalNotes/prescriptions/labs.
+ * `PATCH /practice/conditions/:id` is the only mutation and cannot change
+ * `code` — a wrong code is resolved and a new condition added instead,
+ * preserving the record of what was believed and when.
+ */
+export const patientConditions = pgTable('patient_conditions', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull(),
+  /** Set when the condition belongs to the account holder's DEPENDENT — see medicalNotes.dependentId. */
+  dependentId: uuid('dependent_id').references(() => dependents.id),
+  code: text('code').references(() => icd10Codes.code),
+  /** Denormalized at write time (D2) — required even when code is null. */
+  description: text('description').notNull(),
+  label: text('label'),
+  codeSystem: text('code_system').$type<CodeSystem>(),
+  clinicalStatus: text('clinical_status').$type<ConditionStatus>().notNull().default('active'),
+  onsetDate: text('onset_date'),
+  resolvedDate: text('resolved_date'),
+  /** Provenance — which note introduced it. Nullable: a provider can add a historical condition outside a visit. */
+  sourceNoteId: uuid('source_note_id').references(() => medicalNotes.id, { onDelete: 'set null' }),
+  addedBy: uuid('added_by').references(() => doctors.id),
+  addedByName: text('added_by_name').notNull().default(''),
+  notes: text('notes'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }),
+});
+
+/**
+ * Patient-reported symptoms. Deliberately NOT a diagnosis table (spec D4): a
+ * symptom the patient logged must never silently become a diagnosis on their
+ * chart. `suggestedCode` is a search hint for the provider's DiagnosisPicker
+ * (the "For this patient" candidates band) and is never shown to the patient
+ * as a finding — see GET /me/symptoms vs GET /practice/patients/:id/symptoms.
+ */
+export const symptomLogs = pgTable('symptom_logs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  dependentId: uuid('dependent_id').references(() => dependents.id),
+  /** Key into the curated catalog shipped in the app (src/constants/symptoms.ts). */
+  symptomKey: text('symptom_key').notNull(),
+  suggestedCode: text('suggested_code').references(() => icd10Codes.code),
+  severity: integer('severity'), // 1..5
+  startedAt: text('started_at').notNull(),
+  appointmentId: uuid('appointment_id').references(() => appointments.id, { onDelete: 'set null' }),
+  notes: text('notes'),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 /**
@@ -1054,7 +1289,9 @@ export const auditLog = pgTable('audit_log', {
   actorId: uuid('actor_id').notNull().references(() => users.id),
   actorAccountType: text('actor_account_type').notNull(),
   action: text('action').$type<'read' | 'create' | 'update' | 'delete'>().notNull(),
-  resourceType: text('resource_type').$type<'document' | 'prescription' | 'lab' | 'medical_note'>().notNull(),
+  resourceType: text('resource_type')
+    .$type<'document' | 'prescription' | 'lab' | 'medical_note' | 'patient_condition' | 'patient_block'>()
+    .notNull(),
   // Best-effort — a specific record id when the route has one, null for a
   // list read (e.g. GET /me/labs has no single record to name).
   resourceId: text('resource_id'),
@@ -1067,6 +1304,7 @@ export const auditLog = pgTable('audit_log', {
 export type UserRow = typeof users.$inferSelect;
 export type DoctorRow = typeof doctors.$inferSelect;
 export type DoctorAvailabilityRow = typeof doctorAvailability.$inferSelect;
+export type DoctorTimeOffRow = typeof doctorTimeOff.$inferSelect;
 export type AppointmentRow = typeof appointments.$inferSelect;
 export type DependentRow = typeof dependents.$inferSelect;
 export type UserSettingsRow = typeof userSettings.$inferSelect;
@@ -1077,6 +1315,10 @@ export type PrescriptionRow = typeof prescriptions.$inferSelect;
 export type LabRow = typeof labs.$inferSelect;
 export type MedicalNoteRow = typeof medicalNotes.$inferSelect;
 export type AuditLogRow = typeof auditLog.$inferSelect;
+export type Icd10CodeRow = typeof icd10Codes.$inferSelect;
+export type ProviderCodeFavoriteRow = typeof providerCodeFavorites.$inferSelect;
+export type PatientConditionRow = typeof patientConditions.$inferSelect;
+export type SymptomLogRow = typeof symptomLogs.$inferSelect;
 export type PaymentRow = typeof payments.$inferSelect;
 export type PlatformSettingsRow = typeof platformSettings.$inferSelect;
 export type EarningsLedgerRow = typeof earningsLedger.$inferSelect;
@@ -1090,3 +1332,4 @@ export type CurrencyRow = typeof currencies.$inferSelect;
 export type ContentBlockRow = typeof contentBlocks.$inferSelect;
 export type PharmacyRow = typeof pharmacies.$inferSelect;
 export type PharmacyPreferenceRow = typeof pharmacyPreferences.$inferSelect;
+export type VitalsChangeRow = typeof vitalsChanges.$inferSelect;

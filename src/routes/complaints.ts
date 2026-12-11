@@ -7,6 +7,13 @@ import { HttpError } from '../lib/errors';
 import { asyncHandler, param } from '../lib/http';
 import { requireAuth } from '../middleware/auth';
 import { isProviderAccountType } from '../lib/providerAccess';
+import { notify } from '../services/notify';
+import { sendEmail } from '../services/email';
+
+/** Minimal HTML escaping for user-typed text placed in an email body. */
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+}
 
 const router = Router();
 router.use(requireAuth);
@@ -80,7 +87,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const input = z
       .object({
-        category: z.enum(['billing', 'appointment', 'provider', 'technical', 'other']),
+        category: z.enum(['complaint', 'billing', 'appointment', 'provider', 'vendor', 'technical', 'other']),
         subject: z.string().min(2).max(120),
         description: z.string().min(10),
         appointmentId: z.string().uuid().optional(),
@@ -120,6 +127,26 @@ router.post(
         unreadForAdmin: 1,
       })
       .returning();
+
+    // Confirm receipt to the filer (client feedback, Dec 2026) — in-app and,
+    // where we have an address, by email. Both are fire-and-forget side
+    // effects: a failed confirmation must never fail the report itself.
+    await notify(
+      req.user!.id,
+      'We received your report',
+      `"${input.subject}" is with our support team. You can chat with them from Report a Problem.`,
+    );
+    if (author?.email) {
+      sendEmail(
+        author.email,
+        'We received your report',
+        `<p>Hi ${escapeHtml(author.firstName)},</p>` +
+          `<p>Thanks for letting us know. Your report "<strong>${escapeHtml(input.subject)}</strong>" is with our support team, ` +
+          `and you'll see their reply in the app under Report a Problem, where you can also chat with them.</p>` +
+          `<p>— Eko Telehealth Support</p>`,
+      ).catch((err) => console.error('[complaints] confirmation email failed:', err instanceof Error ? err.message : err));
+    }
+
     res.status(201).json(toComplaint(row!));
   }),
 );

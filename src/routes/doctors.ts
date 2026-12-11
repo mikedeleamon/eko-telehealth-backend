@@ -26,6 +26,8 @@ function toDoctor(d: DoctorRow) {
     canProvideInHome: d.canProvideInHome,
     spokenLanguages: d.spokenLanguages,
     providerType: d.providerType,
+    patientCount: d.patientCount,
+    yearsExperience: d.yearsExperience,
   };
 }
 

@@ -7,14 +7,17 @@ import {
   biometrics,
   dependents,
   documents,
+  icd10Codes,
   insuranceInfo,
   labs,
   medicalNotes,
+  patientConditions,
   payments,
   payoutMethods,
   pharmacies,
   pharmacyPreferences,
   prescriptions,
+  symptomLogs,
   userSettings,
   users,
   type DependentRow,
@@ -32,9 +35,11 @@ import {
   ownedDependent,
   pharmacyNamesFor,
   toBiometrics,
+  toCondition,
   toDocument,
   toLab,
   toPrescription,
+  toSymptomLog,
   upsertBiometrics,
 } from './practice';
 import { asyncHandler, param } from '../lib/http';
@@ -163,15 +168,32 @@ router.put(
 /**
  * Resolve a saved preference to its display shape. When it references a
  * directory pharmacy (Batch 3 Phase 3), the client gets that pharmacy's
- * current name/address/fax — not a stale copy — plus `pharmacyId` so the UI
+ * current name/address/phone/email — not a stale copy — plus `pharmacyId` so the UI
  * knows it's an in-network pick rather than free text.
  */
 async function resolvePharmacyPreference(pref: PharmacyPreferenceRow) {
   if (pref.pharmacyId) {
     const [pharmacy] = await getDb().select().from(pharmacies).where(eq(pharmacies.id, pref.pharmacyId));
-    if (pharmacy) return { pharmacyId: pharmacy.id, name: pharmacy.name, address: pharmacy.address, fax: pharmacy.fax };
+    if (pharmacy) {
+      return {
+        pharmacyId: pharmacy.id,
+        name: pharmacy.name,
+        address: pharmacy.address,
+        phone: pharmacy.phone,
+        email: pharmacy.email ?? undefined,
+        fax: pharmacy.phone, // legacy alias for app builds released before phone/email
+      };
+    }
   }
-  return { pharmacyId: null, name: pref.name ?? undefined, address: pref.address ?? '', fax: pref.fax ?? '' };
+  const phone = pref.phone ?? pref.fax ?? '';
+  return {
+    pharmacyId: null,
+    name: pref.name ?? undefined,
+    address: pref.address ?? '',
+    phone,
+    email: pref.email ?? undefined,
+    fax: phone, // legacy alias
+  };
 }
 
 /** GET /me/pharmacy — null when the user hasn't set one. */
@@ -189,12 +211,21 @@ router.get(
 /**
  * PUT /me/pharmacy — upsert; one preference per user. Accepts either shape:
  * `{ pharmacyId }` to pick a directory pharmacy (in-network), or
- * `{ name?, address, fax }` free text for one that isn't in the directory
+ * `{ name?, address, phone, email? }` free text for one that isn't in the directory
+ * (older app builds send `fax` instead of `phone`; it's accepted as the phone)
  * (out-of-network fallback — never blocked on a pharmacy being onboarded).
  */
 const pharmacyInputSchema = z.union([
   z.object({ pharmacyId: z.string().min(1) }),
-  z.object({ name: z.string().optional(), address: z.string().min(1), fax: z.string().min(1) }),
+  z
+    .object({
+      name: z.string().optional(),
+      address: z.string().min(1),
+      phone: z.string().min(1).optional(),
+      email: z.string().email().optional(),
+      fax: z.string().min(1).optional(),
+    })
+    .refine((v) => !!(v.phone ?? v.fax), { message: 'phone is required', path: ['phone'] }),
 ]);
 
 router.put(
@@ -205,8 +236,15 @@ router.put(
     // Same as insurance: PUT replaces, so switching shapes clears the other.
     const values =
       'pharmacyId' in input
-        ? { pharmacyId: input.pharmacyId, name: null, address: null, fax: null }
-        : { pharmacyId: null, name: input.name ?? null, address: input.address, fax: input.fax };
+        ? { pharmacyId: input.pharmacyId, name: null, address: null, phone: null, email: null, fax: null }
+        : {
+            pharmacyId: null,
+            name: input.name ?? null,
+            address: input.address,
+            phone: (input.phone ?? input.fax)!,
+            email: input.email ?? null,
+            fax: null,
+          };
 
     const [row] = await getDb()
       .insert(pharmacyPreferences)
@@ -530,6 +568,8 @@ router.get(
 function toPatientVisitNote(n: typeof medicalNotes.$inferSelect) {
   return {
     id: n.id,
+    /** The visit this note documents — lets Appointment Details show its outcome. */
+    appointmentId: n.appointmentId ?? undefined,
     date: n.date,
     visitType: n.visitType ?? undefined,
     doctorName: n.doctorName,
@@ -649,6 +689,146 @@ router.delete(
       .returning();
     if (!row) throw new HttpError(404, 'Lab result not found');
     res.json({ ok: true });
+  }),
+);
+
+// ── Conditions (patient self, read-only) ────────────────────────────────────
+//
+// Patients cannot write conditions — the problem list is provider-authored.
+// The "this looks wrong" affordance opens the existing support/message flow;
+// it does not mutate the chart.
+
+/** GET /me/conditions — the signed-in patient's own problem list. */
+router.get(
+  '/conditions',
+  auditAccess('patient_condition'),
+  asyncHandler(async (req, res) => {
+    const rows = await getDb()
+      .select()
+      .from(patientConditions)
+      .where(and(eq(patientConditions.patientId, req.user!.id), isNull(patientConditions.dependentId)))
+      .orderBy(desc(patientConditions.createdAt));
+    res.json(rows.map((r) => toCondition(r)));
+  }),
+);
+
+/** GET /me/dependents/:id/conditions — the same self-view, scoped to one dependent. */
+router.get(
+  '/dependents/:id/conditions',
+  auditAccess('patient_condition'),
+  asyncHandler(async (req, res) => {
+    const dependentId = param(req, 'id');
+    await ownedDependent(req.user!.id, dependentId);
+    const rows = await getDb()
+      .select()
+      .from(patientConditions)
+      .where(and(eq(patientConditions.patientId, req.user!.id), eq(patientConditions.dependentId, dependentId)))
+      .orderBy(desc(patientConditions.createdAt));
+    res.json(rows.map((r) => toCondition(r)));
+  }),
+);
+
+// ── Symptom logs (patient self) ──────────────────────────────────────────────
+//
+// Wellness data the patient owns outright — like /me/dependents, not
+// auditAccess-wrapped (that's reserved for clinical records a provider
+// touches). `suggestedCode` is never taken from the client at face value:
+// it's re-validated against icd10_codes and silently dropped if unknown,
+// since it's a search hint for the provider's picker, not a clinical fact.
+
+const symptomLogInputSchema = z.object({
+  symptomKey: z.string().min(1).max(80),
+  suggestedCode: z.string().max(10).optional(),
+  severity: z.number().int().min(1).max(5).optional(),
+  startedAt: z.string().min(1).max(40),
+  appointmentId: z.string().uuid().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+const symptomLogUpdateSchema = z.object({
+  severity: z.number().int().min(1).max(5).optional(),
+  notes: z.string().max(1000).optional(),
+  resolvedAt: z.string().datetime().optional(),
+});
+
+/** GET /me/symptoms — the signed-in patient's own symptom log. */
+router.get(
+  '/symptoms',
+  asyncHandler(async (req, res) => {
+    const rows = await getDb()
+      .select()
+      .from(symptomLogs)
+      .where(eq(symptomLogs.userId, req.user!.id))
+      .orderBy(desc(symptomLogs.createdAt));
+    res.json(rows.map(toSymptomLog));
+  }),
+);
+
+/** POST /me/symptoms */
+router.post(
+  '/symptoms',
+  asyncHandler(async (req, res) => {
+    const input = symptomLogInputSchema.parse(req.body);
+    const db = getDb();
+    if (input.appointmentId) {
+      const [visit] = await db.select().from(appointments).where(eq(appointments.id, input.appointmentId));
+      if (!visit || visit.patientId !== req.user!.id) throw new HttpError(404, 'Appointment not found');
+    }
+    let suggestedCode: string | null = null;
+    if (input.suggestedCode) {
+      const [code] = await db.select().from(icd10Codes).where(eq(icd10Codes.code, input.suggestedCode));
+      if (code) suggestedCode = code.code;
+    }
+    const [row] = await db
+      .insert(symptomLogs)
+      .values({
+        userId: req.user!.id,
+        symptomKey: input.symptomKey,
+        suggestedCode,
+        severity: input.severity ?? null,
+        startedAt: input.startedAt,
+        appointmentId: input.appointmentId ?? null,
+        notes: input.notes ?? null,
+      })
+      .returning();
+    res.status(201).json(toSymptomLog(row!));
+  }),
+);
+
+/** PATCH /me/symptoms/:id — severity, notes, resolvedAt only; the symptom itself can't change. */
+router.patch(
+  '/symptoms/:id',
+  asyncHandler(async (req, res) => {
+    const input = symptomLogUpdateSchema.parse(req.body);
+    const db = getDb();
+    const [existing] = await db
+      .select()
+      .from(symptomLogs)
+      .where(and(eq(symptomLogs.id, param(req, 'id')), eq(symptomLogs.userId, req.user!.id)));
+    if (!existing) throw new HttpError(404, 'Symptom log not found');
+    const [row] = await db
+      .update(symptomLogs)
+      .set({
+        severity: input.severity ?? existing.severity,
+        notes: input.notes ?? existing.notes,
+        resolvedAt: input.resolvedAt ? new Date(input.resolvedAt) : existing.resolvedAt,
+      })
+      .where(eq(symptomLogs.id, existing.id))
+      .returning();
+    res.json(toSymptomLog(row!));
+  }),
+);
+
+/** DELETE /me/symptoms/:id — scoped to the owner. */
+router.delete(
+  '/symptoms/:id',
+  asyncHandler(async (req, res) => {
+    const [row] = await getDb()
+      .delete(symptomLogs)
+      .where(and(eq(symptomLogs.id, param(req, 'id')), eq(symptomLogs.userId, req.user!.id)))
+      .returning();
+    if (!row) throw new HttpError(404, 'Symptom log not found');
+    res.status(204).send();
   }),
 );
 

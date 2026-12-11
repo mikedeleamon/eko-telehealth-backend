@@ -70,6 +70,11 @@ router.post(
           : `This appointment is not awaiting payment (it is ${appt.status}).`,
       );
     }
+    // A visit the doctor booked for the patient needs the patient's explicit
+    // yes first (POST /appointments/:id/accept) — paying no longer implies it.
+    if (appt.scheduledByDoctor && appt.patientResponse !== 'accepted') {
+      throw new HttpError(409, 'Accept this appointment before paying for it.');
+    }
 
     const consultationFee = parseAmount(appt.fee) || 15000;
     const rates = await getPlatformSettings();

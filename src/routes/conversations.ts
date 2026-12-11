@@ -5,6 +5,7 @@ import { configured } from '../config/env';
 import { getDb } from '../db/client';
 import { conversations, doctors, messages, users } from '../db/schema';
 import { HttpError } from '../lib/errors';
+import { BLOCKED_MESSAGE, isBlocked } from '../lib/blocks';
 import { asyncHandler, param } from '../lib/http';
 import { formatClockTime, formatConversationTime } from '../lib/format';
 import { requireAuth } from '../middleware/auth';
@@ -27,6 +28,7 @@ router.post(
 
     const [doctor] = await db.select().from(doctors).where(eq(doctors.id, doctorId));
     if (!doctor) throw new HttpError(404, 'Doctor not found');
+    if (await isBlocked(doctor.id, req.user!.id)) throw new HttpError(403, BLOCKED_MESSAGE);
 
     let [conversation] = await db
       .select()
@@ -124,6 +126,9 @@ router.get(
         text: m.text,
         fromMe: m.senderId === req.user!.id,
         time: formatClockTime(m.createdAt),
+        attachment: m.attachmentUrl
+          ? { url: m.attachmentUrl, name: m.attachmentName ?? 'Attachment', mimeType: '', kind: m.attachmentType ?? 'file' }
+          : undefined,
       })),
     );
   }),

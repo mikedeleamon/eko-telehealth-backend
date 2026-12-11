@@ -37,7 +37,7 @@ ALTER TABLE roster_patients ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES use
 -- this same match lazily for anything this backfill leaves unlinked.
 WITH candidates AS (
   SELECT rp.id AS roster_id, u.id AS user_id,
-         count(DISTINCT u.id) OVER (PARTITION BY rp.id) AS match_count
+         count(*) OVER (PARTITION BY rp.id) AS match_count
   FROM roster_patients rp
   JOIN appointments a ON a.doctor_id = rp.doctor_id
   JOIN users u ON u.id = a.patient_id

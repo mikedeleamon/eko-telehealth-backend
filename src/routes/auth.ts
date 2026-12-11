@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { and, desc, eq, gte } from 'drizzle-orm';
 import { z } from 'zod';
+import { env } from '../config/env';
 import { getDb } from '../db/client';
-import { pendingSignups, users, verificationCodes, type UserRow } from '../db/schema';
+import { doctors, pendingSignups, users, verificationCodes, type UserRow } from '../db/schema';
 import { HttpError } from '../lib/errors';
 import { asyncHandler } from '../lib/http';
 import { signLoginChallenge, signSession, verifyLoginChallenge } from '../lib/jwt';
@@ -32,23 +33,37 @@ function normalizeDestination(destination: string, channel: 'email' | 'sms'): st
   return channel === 'sms' ? normalizeMsisdn(destination) : destination.toLowerCase();
 }
 
+/** Build a client-facing URL from an R2 key, same convention as govIdUrl below. */
+function avatarUrl(key: string | null): string | null {
+  if (!key) return null;
+  const base = env.r2.publicBaseUrl;
+  return base ? `${base.replace(/\/$/, '')}/${key}` : key;
+}
+
+/** The client-facing User object — one shape for every response that returns it. */
+function toUserJson(user: UserRow) {
+  return {
+    id: user.id,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    email: user.email,
+    phone: user.phone,
+    accountType: user.accountType,
+    spokenLanguages: user.spokenLanguages,
+    preferredCurrency: user.preferredCurrency,
+    twoFactorEnabled: user.twoFactorEnabled,
+    avatar: avatarUrl(user.avatar),
+    dateOfBirth: user.dateOfBirth,
+    address: user.address,
+    eyeColor: user.eyeColor,
+    hairColor: user.hairColor,
+  };
+}
+
 /** Shape the { user, accessToken, refreshToken } payload both clients expect. */
 function sessionResponse(user: UserRow) {
   const { accessToken, refreshToken } = signSession({ id: user.id, accountType: user.accountType, email: user.email });
-  return {
-    user: {
-      id: user.id,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      email: user.email,
-      accountType: user.accountType,
-      spokenLanguages: user.spokenLanguages,
-      preferredCurrency: user.preferredCurrency,
-      twoFactorEnabled: user.twoFactorEnabled,
-    },
-    accessToken,
-    refreshToken,
-  };
+  return { user: toUserJson(user), accessToken, refreshToken };
 }
 
 /** POST /auth/login */
@@ -425,6 +440,21 @@ router.patch(
         // Login 2FA opt-in — the code always goes to this account's already-
         // verified email, so toggling it on needs no extra proof step.
         twoFactorEnabled: z.boolean().optional(),
+        // R2 object key from POST /uploads/presign {kind:'avatar'} — the
+        // client uploads the bytes straight to R2 and only sends us the key.
+        avatar: z.string().min(1).optional(),
+        // About Me (client feedback, Dec 2026). An empty string clears the
+        // field, so these are checked against `undefined`, not truthiness.
+        dateOfBirth: z
+          .string()
+          .regex(/^(\d{2}-\d{2}-\d{4})?$/, 'Date of birth must be DD-MM-YYYY')
+          .optional(),
+        address: z.string().max(300).optional(),
+        eyeColor: z.string().max(40).optional(),
+        hairColor: z.string().max(40).optional(),
+        // Providers only: the specialty shown on their public profile
+        // (client feedback, Dec 2026). Lives on the doctors row, not users.
+        specialty: z.string().trim().min(2).max(80).optional(),
       })
       .parse(req.body);
 
@@ -436,6 +466,11 @@ router.patch(
       spokenLanguages: string[];
       preferredCurrency: string;
       twoFactorEnabled: boolean;
+      avatar: string;
+      dateOfBirth: string | null;
+      address: string | null;
+      eyeColor: string | null;
+      hairColor: string | null;
     }> = {};
     if (input.firstName) updates.firstName = input.firstName;
     if (input.lastName) updates.lastName = input.lastName;
@@ -450,20 +485,40 @@ router.patch(
     if (input.spokenLanguages !== undefined) updates.spokenLanguages = input.spokenLanguages;
     if (input.preferredCurrency) updates.preferredCurrency = input.preferredCurrency;
     if (input.twoFactorEnabled !== undefined) updates.twoFactorEnabled = input.twoFactorEnabled;
-    if (!Object.keys(updates).length) throw new HttpError(400, 'Nothing to update.');
+    if (input.avatar) updates.avatar = input.avatar;
+    for (const key of ['dateOfBirth', 'address', 'eyeColor', 'hairColor'] as const) {
+      const value = input[key];
+      if (value !== undefined) updates[key] = value.trim() || null;
+    }
+    const isProvider = req.user!.accountType === 'Doctor' || req.user!.accountType === 'Provider';
+    if (input.specialty !== undefined && !isProvider) throw new HttpError(403, 'Only providers have a specialty.');
+    if (!Object.keys(updates).length && input.specialty === undefined) throw new HttpError(400, 'Nothing to update.');
 
-    const [user] = await db.update(users).set(updates).where(eq(users.id, req.user!.id)).returning();
+    const [user] = Object.keys(updates).length
+      ? await db.update(users).set(updates).where(eq(users.id, req.user!.id)).returning()
+      : await db.select().from(users).where(eq(users.id, req.user!.id));
     if (!user) throw new HttpError(401, 'Session expired or invalid');
-    res.json({
-      id: user.id,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      email: user.email,
-      accountType: user.accountType,
-      spokenLanguages: user.spokenLanguages,
-      preferredCurrency: user.preferredCurrency,
-      twoFactorEnabled: user.twoFactorEnabled,
-    });
+
+    // A provider's specialty and spoken languages are what patients search
+    // and filter on, and those read the doctors row, so keep it in step.
+    if (isProvider && (input.specialty !== undefined || input.spokenLanguages !== undefined)) {
+      await db
+        .update(doctors)
+        .set({
+          ...(input.specialty !== undefined ? { specialty: input.specialty } : {}),
+          ...(input.spokenLanguages !== undefined ? { spokenLanguages: input.spokenLanguages } : {}),
+        })
+        .where(eq(doctors.userId, user.id));
+    }
+
+    // A Doctor/Provider's public search-facing photo lives on `doctors.avatar`
+    // (that's the column every browsing screen actually reads) — keep it in
+    // sync here rather than adding a second, separate provider-photo upload.
+    if (input.avatar && (user.accountType === 'Doctor' || user.accountType === 'Provider')) {
+      await db.update(doctors).set({ avatar: avatarUrl(user.avatar) }).where(eq(doctors.userId, user.id));
+    }
+
+    res.json(toUserJson(user));
   }),
 );
 

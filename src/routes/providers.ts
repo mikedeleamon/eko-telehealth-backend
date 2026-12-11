@@ -64,6 +64,8 @@ router.get(
       // Only meaningful once live — drives client-side capability UX
       // (real enforcement is server-side, see lib/providerCapabilities.ts).
       providerType: profile?.providerType ?? null,
+      // Shown and edited on the provider's Edit Profile (client feedback, Dec 2026).
+      specialty: profile?.specialty ?? null,
       application: application
         ? { id: application.id, status: application.status, submittedAt: application.submittedAt }
         : null,

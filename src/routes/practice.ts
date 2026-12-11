@@ -1,39 +1,66 @@
 import { Router } from 'express';
-import { and, desc, eq, gte, inArray, lt } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
 import {
-  agendaItems,
   appointments,
   biometrics,
+  conversations,
   dependents,
   doctors,
   documents,
   earningsLedger,
+  icd10Codes,
   labs,
   medicalNotes,
+  patientBlocks,
+  patientConditions,
   payments,
+  payouts,
   pharmacies,
   pharmacyPreferences,
   prescriptions,
+  providerCodeFavorites,
   rosterPatients,
+  symptomLogs,
   users,
+  vitalsChanges,
+  type AppointmentRow,
   type BiometricsRow,
+  type CodedDiagnosis,
+  type DoctorTimeOffRow,
   type DocumentRow,
   type EarningsLedgerRow,
   type LabRow,
   type MedicalNoteRow,
   type NoteAmendment,
+  type PatientConditionRow,
   type PrescriptionRow,
+  type SymptomLogRow,
+  type VitalsChangeRow,
 } from '../db/schema';
 import { randomUUID } from 'node:crypto';
-import { env } from '../config/env';
+import { configured, env } from '../config/env';
+import { isBlocked } from '../lib/blocks';
+import { setChannelFrozen } from '../services/stream';
 import { HttpError } from '../lib/errors';
+import { refillsLeft } from '../lib/prescriptions';
 import { asyncHandler, param } from '../lib/http';
 import { formatClockTime, formatJoined, formatNaira } from '../lib/format';
 import { auditAccess } from '../middleware/audit';
 import { requireAuth, requireAccountType } from '../middleware/auth';
-import { getDoctorAvailability, setDoctorAvailability } from '../services/availability';
+import {
+  addTimeOff,
+  contiguousDurations,
+  findOpenSlot,
+  getAvailableSlots,
+  getDoctorAvailability,
+  getTimeOff,
+  liveAppointmentsOverlapping,
+  removeTimeOff,
+  setDoctorAvailability,
+} from '../services/availability';
+import { formatLagosClockTime, formatLagosDate, lagosDateTimeToUtc } from '../lib/timezone';
 import { createAndDispatchPayout } from '../services/payouts';
 import { bucketKey, bucketLabel, bucketsIn, pctChange, resolveRange } from '../services/revenue';
 import { notify } from '../services/notify';
@@ -241,28 +268,166 @@ router.get(
   }),
 );
 
-/** PUT /practice/patients/:patientId/biometrics — record/update a roster patient's vitals. */
+/** The vitals whose changes are audited (client feedback, Dec 2026). */
+const AUDITED_VITALS = ['height', 'weight', 'bmi'] as const;
+const VITALS_CHANGE_REASONS = ['lost_weight', 'gained_weight', 'inaccurate', 'other'] as const;
+
+function toVitalsChange(c: VitalsChangeRow) {
+  return {
+    id: c.id,
+    field: c.field,
+    oldValue: c.oldValue ?? undefined,
+    newValue: c.newValue ?? undefined,
+    reason: c.reason,
+    note: c.note ?? undefined,
+    changedByName: c.changedByName,
+    createdAt: c.createdAt.toISOString(),
+  };
+}
+
+/**
+ * PUT /practice/patients/:patientId/biometrics — record/update a roster
+ * patient's vitals.
+ *
+ * Changing a height, weight or BMI that was already recorded needs a reason
+ * (client feedback, Dec 2026): who and when come from the session, but only
+ * the doctor knows why the number moved. First-time values are logged as
+ * 'initial' without asking.
+ */
 router.put(
   '/patients/:patientId/biometrics',
   asyncHandler(async (req, res) => {
-    const input = biometricsInputSchema.parse(req.body);
+    const { reason, reasonNote, ...input } = biometricsInputSchema
+      .extend({
+        reason: z.enum(VITALS_CHANGE_REASONS).optional(),
+        reasonNote: z.string().max(300).optional(),
+      })
+      .parse(req.body);
+    const db = getDb();
     const patientId = await resolvePatientId(param(req, 'patientId'));
+    const [before] = await db.select().from(biometrics).where(eq(biometrics.patientId, patientId));
+
+    const clean = (v: string | null | undefined) => v?.trim() || null;
+    const changes = AUDITED_VITALS.map((field) => ({ field, oldValue: clean(before?.[field]), newValue: clean(input[field]) }))
+      .filter((c) => c.oldValue !== c.newValue);
+    const corrections = changes.filter((c) => c.oldValue !== null);
+    if (corrections.length) {
+      if (!reason) throw new HttpError(400, 'Give a reason for changing height, weight or BMI.');
+      if (reason === 'other' && !reasonNote?.trim()) throw new HttpError(400, 'Describe the reason for this change.');
+    }
+
     const row = await upsertBiometrics(patientId, input);
+    if (changes.length) {
+      const docId = await doctorIdFor(req.user!.id);
+      const [doc] = docId ? await db.select().from(doctors).where(eq(doctors.id, docId)) : [];
+      await db.insert(vitalsChanges).values(
+        changes.map((c) => ({
+          patientId,
+          field: c.field,
+          oldValue: c.oldValue,
+          newValue: c.newValue,
+          reason: c.oldValue === null ? ('initial' as const) : reason!,
+          note: c.oldValue === null ? null : reasonNote?.trim() || null,
+          changedByUserId: req.user!.id,
+          changedByName: doc?.name ?? req.user!.email,
+        })),
+      );
+    }
     res.status(201).json(toBiometrics(row));
   }),
 );
 
-/** GET /practice/agenda — the doctor's agenda for the day. */
+/** GET /practice/patients/:patientId/vitals-history — who changed height/weight/BMI, when and why, newest first. */
 router.get(
-  '/agenda',
+  '/patients/:patientId/vitals-history',
   asyncHandler(async (req, res) => {
-    const db = getDb();
-    const docId = await doctorIdFor(req.user!.id);
-    const rows = docId
-      ? await db.select().from(agendaItems).where(eq(agendaItems.doctorId, docId))
-      : await db.select().from(agendaItems);
+    const patientId = await resolvePatientId(param(req, 'patientId'));
+    const rows = await getDb()
+      .select()
+      .from(vitalsChanges)
+      .where(eq(vitalsChanges.patientId, patientId))
+      .orderBy(desc(vitalsChanges.createdAt))
+      .limit(50);
+    res.json(rows.map(toVitalsChange));
+  }),
+);
 
-    res.json(rows.map((a) => ({ id: a.id, name: a.name, type: a.type, time: a.time, status: a.status })));
+// ── Patient blocks ──────────────────────────────────────────────────────────
+
+/**
+ * Freeze (or thaw) the existing thread between this provider and patient, so
+ * a block also stops messages in a conversation that already exists. Best
+ * effort: the block itself is already saved and enforced on new threads.
+ */
+async function freezeThread(doctorId: string, patientUserId: string, frozen: boolean): Promise<void> {
+  if (!configured.stream()) return;
+  const [conv] = await getDb()
+    .select({ id: conversations.id })
+    .from(conversations)
+    .where(and(eq(conversations.doctorId, doctorId), eq(conversations.patientId, patientUserId)));
+  if (!conv) return;
+  try {
+    await setChannelFrozen(conv.id, frozen);
+  } catch (err) {
+    console.error('[stream] setChannelFrozen failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+/** GET /practice/patients/:patientId/block — whether the signed-in provider has blocked this patient. */
+router.get(
+  '/patients/:patientId/block',
+  asyncHandler(async (req, res) => {
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) return void res.json({ blocked: false });
+    const db = getDb();
+    const patientUserId = await resolvePatientId(param(req, 'patientId'));
+    const [row] = await db
+      .select()
+      .from(patientBlocks)
+      .where(and(eq(patientBlocks.doctorId, docId), eq(patientBlocks.patientUserId, patientUserId)));
+    res.json(row ? { blocked: true, reason: row.reason ?? undefined, since: row.createdAt.toISOString() } : { blocked: false });
+  }),
+);
+
+/**
+ * POST /practice/patients/:patientId/block — stop this patient booking or
+ * starting conversations with the signed-in provider. Existing visits are
+ * left alone: cancelling them is a separate, deliberate step.
+ */
+router.post(
+  '/patients/:patientId/block',
+  auditAccess('patient_block'),
+  asyncHandler(async (req, res) => {
+    const { reason } = z.object({ reason: z.string().max(300).optional() }).parse(req.body ?? {});
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'Only providers can block patients.');
+    const db = getDb();
+    const patientUserId = await resolvePatientId(param(req, 'patientId'));
+    const [user] = await db.select({ id: users.id }).from(users).where(eq(users.id, patientUserId));
+    if (!user) throw new HttpError(409, "This patient doesn't have an app account, so there's nothing to block.");
+    const [row] = await db
+      .insert(patientBlocks)
+      .values({ doctorId: docId, patientUserId, reason: reason?.trim() || null })
+      .onConflictDoUpdate({ target: [patientBlocks.doctorId, patientBlocks.patientUserId], set: { reason: reason?.trim() || null } })
+      .returning();
+    await freezeThread(docId, patientUserId, true);
+    res.status(201).json({ blocked: true, reason: row!.reason ?? undefined, since: row!.createdAt.toISOString() });
+  }),
+);
+
+/** DELETE /practice/patients/:patientId/block — lift the block. */
+router.delete(
+  '/patients/:patientId/block',
+  auditAccess('patient_block'),
+  asyncHandler(async (req, res) => {
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'Only providers can block patients.');
+    const patientUserId = await resolvePatientId(param(req, 'patientId'));
+    await getDb()
+      .delete(patientBlocks)
+      .where(and(eq(patientBlocks.doctorId, docId), eq(patientBlocks.patientUserId, patientUserId)));
+    await freezeThread(docId, patientUserId, false);
+    res.json({ blocked: false });
   }),
 );
 
@@ -333,28 +498,312 @@ router.get(
       .where(eq(appointments.doctorId, docId))
       .orderBy(desc(appointments.createdAt));
 
-    // Resolve patient names in one query rather than per row.
-    const patientIds = [...new Set(rows.map((r) => r.patientId))];
-    const patients = patientIds.length
-      ? await db.select().from(users).where(inArray(users.id, patientIds))
-      : [];
-    const nameById = new Map(patients.map((p) => [p.id, `${p.firstName} ${p.lastName}`]));
+    res.json(await toPracticeAppointments(docId, rows));
+  }),
+);
 
-    // `doctor` is the counterparty label — the account the doctor deals with.
-    // `patientName` is who the visit is actually FOR, which differs on a proxy
-    // booking (the dependent, not the account holder who booked it).
-    const patientNames = await patientNamesFor(rows);
-    res.json(
-      rows.map((r) => ({
-        ...toAppointment(r, patientNames.get(r.id)),
-        doctor: nameById.get(r.patientId) ?? 'Patient',
-        // The account this visit belongs to. Doctor-scoped only, and the
-        // Appointment contract has always documented it as required here —
-        // without it a schedule entry can only be matched to a patient by
-        // display name, and starting a call needs an exact match.
-        patientId: r.patientId,
-      })),
+/** Whole years since a DD-MM-YYYY date of birth (how dependents.dob is stored), or undefined if unparseable. */
+function ageFromDmy(dob: string): number | undefined {
+  const m = /^(\d{1,2})-(\d{1,2})-(\d{4})$/.exec(dob.trim());
+  if (!m) return undefined;
+  const [day, month, year] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const now = new Date();
+  let age = now.getFullYear() - year;
+  if (now.getMonth() + 1 < month || (now.getMonth() + 1 === month && now.getDate() < day)) age -= 1;
+  return age >= 0 && age < 150 ? age : undefined;
+}
+
+/**
+ * Map appointment rows to the doctor-scoped contract — the shape GET
+ * /practice/appointments has always returned, plus `patientAge` for the
+ * scheduler card. Every lookup is batched, so a list costs a fixed handful of
+ * queries rather than one per row.
+ *
+ * `doctor` is the counterparty label — the account the doctor deals with.
+ * `patientName` is who the visit is actually FOR, which differs on a proxy
+ * booking (the dependent, not the account holder who booked it); the age
+ * follows the same person.
+ */
+async function toPracticeAppointments(docId: string, rows: AppointmentRow[]) {
+  const db = getDb();
+  const patientIds = [...new Set(rows.map((r) => r.patientId))];
+  const patients = patientIds.length ? await db.select().from(users).where(inArray(users.id, patientIds)) : [];
+  const nameById = new Map(patients.map((p) => [p.id, `${p.firstName} ${p.lastName}`]));
+
+  // Ages come from the doctor's own roster (the only place an account holder's
+  // age is recorded) and from a dependent's date of birth.
+  const roster = patientIds.length
+    ? await db
+        .select({ userId: rosterPatients.userId, age: rosterPatients.age })
+        .from(rosterPatients)
+        .where(and(eq(rosterPatients.doctorId, docId), inArray(rosterPatients.userId, patientIds)))
+    : [];
+  const ageByUser = new Map(roster.map((r) => [r.userId!, r.age]));
+  const dependentIds = [...new Set(rows.map((r) => r.dependentId).filter((id): id is string => !!id))];
+  const deps = dependentIds.length ? await db.select().from(dependents).where(inArray(dependents.id, dependentIds)) : [];
+  const ageByDependent = new Map(deps.map((d) => [d.id, ageFromDmy(d.dob)]));
+
+  const patientNames = await patientNamesFor(rows);
+  return rows.map((r) => ({
+    ...toAppointment(r, patientNames.get(r.id)),
+    doctor: nameById.get(r.patientId) ?? 'Patient',
+    // The account this visit belongs to. Doctor-scoped only, and the
+    // Appointment contract has always documented it as required here —
+    // without it a schedule entry can only be matched to a patient by
+    // display name, and starting a call needs an exact match.
+    patientId: r.patientId,
+    patientAge: r.dependentId ? ageByDependent.get(r.dependentId) : ageByUser.get(r.patientId),
+  }));
+}
+
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * GET /practice/slots?date=YYYY-MM-DD — the signed-in doctor's own open slots
+ * for a day: the same list patients book from (working hours, minus bookings,
+ * minus blocked time), so a doctor-scheduled visit can never land somewhere a
+ * patient couldn't.
+ */
+router.get(
+  '/slots',
+  asyncHandler(async (req, res) => {
+    const { date } = z.object({ date: z.string().regex(YMD) }).parse(req.query);
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
+    res.json({ date, slots: await getAvailableSlots(docId, date) });
+  }),
+);
+
+/**
+ * POST /practice/appointments — the doctor books a visit for one of their
+ * patients.
+ *
+ * Skips the approval step (the doctor IS the approver) and starts at
+ * 'pending_payment': the patient is notified and pays through the normal
+ * checkout, and only the verified payment webhook confirms it — the same
+ * money path as a patient-requested visit, so earnings, receipts and payouts
+ * need nothing new.
+ *
+ * Only a patient with a real account can be booked: `patientId` is the
+ * doctor's roster id, which must resolve to an app user. A walk-in roster
+ * entry has nobody to notify or bill.
+ *
+ * The visit must start on one of the doctor's open slots and may run across
+ * consecutive open slots (see contiguousDurations) — never past working
+ * hours, into blocked time, or over another booking.
+ */
+router.post(
+  '/appointments',
+  asyncHandler(async (req, res) => {
+    const input = z
+      .object({
+        /** The doctor's roster id for the patient (what the Patients tab carries). */
+        patientId: z.string().min(1),
+        /** ISO instant — one of GET /practice/slots, re-validated below. */
+        startAt: z.string().min(1),
+        type: z.enum(['Video Visit', 'Clinic Visit', 'Home Visit']),
+        reason: z.string().trim().max(500).optional(),
+        /** Defaults to the starting slot's length. */
+        durationMinutes: z.number().int().positive().max(12 * 60).optional(),
+        /** Book it for one of the patient's dependents (proxy care). */
+        dependentId: z.string().uuid().optional(),
+      })
+      .parse(req.body);
+
+    const startAt = new Date(input.startAt);
+    if (Number.isNaN(startAt.getTime())) throw new HttpError(400, 'Invalid start time.');
+
+    const db = getDb();
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
+    const [doctor] = await db.select().from(doctors).where(eq(doctors.id, docId));
+    if (!doctor) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
+    if (input.type === 'Home Visit' && !doctor.canProvideInHome) {
+      throw new HttpError(409, 'You are not certified for home visits.');
+    }
+
+    // The roster entry must be this doctor's own — resolvePatientId alone
+    // would happily resolve another practice's roster id.
+    const [roster] = await db
+      .select()
+      .from(rosterPatients)
+      .where(and(eq(rosterPatients.id, input.patientId), eq(rosterPatients.doctorId, docId)));
+    if (!roster) throw new HttpError(404, 'Patient not found');
+    const patientUserId = await resolvePatientId(roster.id);
+    const [patient] = patientUserId === roster.id ? [] : await db.select().from(users).where(eq(users.id, patientUserId));
+    if (!patient) {
+      throw new HttpError(422, `${roster.name} doesn't have an Eko account yet, so a visit can't be booked or billed for them in the app.`);
+    }
+    if (await isBlocked(docId, patient.id)) {
+      throw new HttpError(409, `You've blocked ${roster.name}. Unblock them first to book a visit.`);
+    }
+    if (input.dependentId) await ownedDependent(patient.id, input.dependentId);
+
+    const slot = await findOpenSlot(docId, startAt);
+    if (!slot) throw new HttpError(409, 'That time is no longer open. Pick another slot.');
+    const durationMinutes = input.durationMinutes ?? slot.durationMinutes;
+    if (durationMinutes !== slot.durationMinutes) {
+      const daySlots = await getAvailableSlots(docId, startAt.toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' }));
+      if (!contiguousDurations(daySlots, slot.startAt).includes(durationMinutes)) {
+        // Shorter than one slot is refused too: it would strand the rest of the
+        // slot, which nobody else could book on the fixed slot grid.
+        throw new HttpError(409, "That visit length doesn't fit your open time from this start. Pick one of the offered lengths.");
+      }
+    }
+
+    const date = formatLagosDate(startAt);
+    const time = formatLagosClockTime(startAt);
+    let row: AppointmentRow;
+    try {
+      [row] = await db
+        .insert(appointments)
+        .values({
+          patientId: patient.id,
+          doctorId: doctor.id,
+          doctorName: doctor.name,
+          specialty: doctor.category,
+          date,
+          time,
+          startAt,
+          durationMinutes,
+          type: input.type,
+          reason: input.reason || null,
+          dependentId: input.dependentId,
+          fee: doctor.fee,
+          status: 'pending_payment',
+          // Starts the same payment window an accepted request gets.
+          acceptedAt: new Date(),
+          scheduledByDoctor: true,
+        })
+        .returning();
+    } catch (err) {
+      // Exact-start collisions are caught by the partial unique index
+      // (migrations/0013). A different-start overlap racing this insert isn't
+      // — the same narrow check-then-insert window patient bookings have.
+      if ((err as { code?: string }).code === '23505') {
+        throw new HttpError(409, 'That slot was just booked — pick another.');
+      }
+      throw err;
+    }
+
+    await notify(
+      patient.id,
+      'Visit Scheduled — Payment Required',
+      `${doctor.name} scheduled a ${input.type.toLowerCase()} for you on ${date} at ${time}. Pay ${doctor.fee} to confirm it.`,
     );
+
+    const [mapped] = await toPracticeAppointments(docId, [row!]);
+    res.status(201).json(mapped);
+  }),
+);
+
+// ── Blocked time ("block out availability") ────────────────────────────────
+
+function toTimeOff(t: DoctorTimeOffRow) {
+  return {
+    id: t.id,
+    startAt: t.startAt.toISOString(),
+    endAt: t.endAt.toISOString(),
+    allDay: t.allDay,
+    reason: t.reason ?? undefined,
+  };
+}
+
+/** Adds whole days to a 'YYYY-MM-DD' Lagos date (calendar arithmetic — no time-of-day involved). */
+function addDaysYmd(date: string, days: number): string {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+/**
+ * GET /practice/time-off?from=YYYY-MM-DD&to=YYYY-MM-DD — the signed-in
+ * doctor's blocked time overlapping that inclusive range of Lagos dates.
+ * Defaults to yesterday through a year out.
+ */
+router.get(
+  '/time-off',
+  asyncHandler(async (req, res) => {
+    const query = z.object({ from: z.string().regex(YMD).optional(), to: z.string().regex(YMD).optional() }).parse(req.query);
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) {
+      res.json([]); // no linked profile yet
+      return;
+    }
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' });
+    const from = lagosDateTimeToUtc(query.from ?? addDaysYmd(today, -1), 0);
+    const to = lagosDateTimeToUtc(addDaysYmd(query.to ?? addDaysYmd(today, 365), 1), 0);
+    const rows = await getTimeOff(docId, from, to);
+    res.json(rows.map(toTimeOff));
+  }),
+);
+
+/**
+ * POST /practice/time-off — block out time. Either whole days (startDate
+ * through endDate, inclusive) or a window on a single day (startMinute to
+ * endMinute, Lagos local). Returns the block plus any still-live visits
+ * already booked inside it: blocking stops NEW bookings but never cancels
+ * existing ones (some are paid; there's no refund or doctor-cancel path), so
+ * the doctor is shown what they still need to handle.
+ */
+router.post(
+  '/time-off',
+  asyncHandler(async (req, res) => {
+    const input = z
+      .object({
+        startDate: z.string().regex(YMD),
+        endDate: z.string().regex(YMD).optional(),
+        startMinute: z.number().int().min(0).max(1439).optional(),
+        endMinute: z.number().int().min(1).max(1440).optional(),
+        reason: z.string().trim().max(120).optional(),
+      })
+      .parse(req.body);
+
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
+
+    const endDate = input.endDate ?? input.startDate;
+    if (endDate < input.startDate) throw new HttpError(400, 'The end date must be on or after the start date.');
+    if (addDaysYmd(input.startDate, 366) < endDate) throw new HttpError(400, 'Block at most a year at a time.');
+
+    const hasWindow = input.startMinute != null || input.endMinute != null;
+    let startAt: Date;
+    let endAt: Date;
+    if (hasWindow) {
+      if (input.startMinute == null || input.endMinute == null) {
+        throw new HttpError(400, 'Give both a start and an end time, or block the whole day.');
+      }
+      if (endDate !== input.startDate) throw new HttpError(400, 'A time window can only cover a single day.');
+      if (input.endMinute <= input.startMinute) throw new HttpError(400, 'The end time must be after the start time.');
+      startAt = lagosDateTimeToUtc(input.startDate, input.startMinute);
+      endAt = lagosDateTimeToUtc(input.startDate, input.endMinute);
+    } else {
+      startAt = lagosDateTimeToUtc(input.startDate, 0);
+      endAt = lagosDateTimeToUtc(addDaysYmd(endDate, 1), 0);
+    }
+    if (endAt <= new Date()) throw new HttpError(400, 'That time has already passed.');
+    // Overlapping blocks are fine (a lunch inside a vacation), but one that's
+    // already wholly covered adds nothing — and a double-tapped Save would
+    // otherwise leave two identical rows to reopen separately.
+    const existing = await getTimeOff(docId, startAt, endAt);
+    if (existing.some((t) => t.startAt <= startAt && t.endAt >= endAt)) {
+      throw new HttpError(409, 'That time is already blocked.');
+    }
+
+    const block = await addTimeOff(docId, { startAt, endAt, allDay: !hasWindow, reason: input.reason || undefined });
+    const conflicts = await liveAppointmentsOverlapping(docId, startAt, endAt);
+    res.status(201).json({ block: toTimeOff(block), conflicts: await toPracticeAppointments(docId, conflicts) });
+  }),
+);
+
+/** DELETE /practice/time-off/:id — reopen blocked time. 404 unless it's the caller's own. */
+router.delete(
+  '/time-off/:id',
+  asyncHandler(async (req, res) => {
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
+    const id = param(req, 'id');
+    if (!UUID_RE.test(id) || !(await removeTimeOff(docId, id))) throw new HttpError(404, 'Blocked time not found');
+    res.status(204).end();
   }),
 );
 
@@ -499,6 +948,14 @@ function toNote(n: MedicalNoteRow, dependentName?: string) {
   };
 }
 
+const codedDiagnosisSchema = z.object({
+  code: z.string().max(10).optional(),
+  description: z.string().min(1).max(300),
+  label: z.string().max(300).optional(),
+  codeSystem: z.literal('icd10cm').optional(),
+  status: z.enum(['confirmed', 'provisional', 'ruled_out']).optional(),
+});
+
 const noteInputSchema = z.object({
   appointmentId: z.string().min(1),
   date: z.string().min(1),
@@ -507,11 +964,53 @@ const noteInputSchema = z.object({
   subjective: z.string().default(''),
   objective: z.string().default(''),
   assessment: z.string().default(''),
-  primaryDiagnosis: z.string().optional(),
-  secondaryDiagnoses: z.array(z.string()).optional(),
+  primaryDiagnosis: codedDiagnosisSchema.optional(),
+  secondaryDiagnoses: z.array(codedDiagnosisSchema).max(12).optional(),
   plan: z.string().default(''),
   status: z.enum(['draft', 'final']).default('final'),
 });
+
+/**
+ * The client never gets to define what a code means: when `code` is present,
+ * resolve it against icd10_codes and overwrite description/codeSystem from
+ * there. Unknown code → 422. Uncoded diagnoses (D3) pass through as-is.
+ */
+async function resolveDiagnosis(
+  dx: z.infer<typeof codedDiagnosisSchema> | undefined,
+  db: ReturnType<typeof getDb>,
+): Promise<CodedDiagnosis | undefined> {
+  if (!dx) return undefined;
+  if (!dx.code) return { description: dx.description, label: dx.label, status: dx.status };
+  const [row] = await db.select().from(icd10Codes).where(eq(icd10Codes.code, dx.code));
+  if (!row) throw new HttpError(422, `Unknown ICD-10 code: ${dx.code}`);
+  return { code: row.code, description: row.description, codeSystem: 'icd10cm', label: dx.label, status: dx.status };
+}
+
+async function resolveDiagnoses(
+  input: z.infer<typeof noteInputSchema>,
+  db: ReturnType<typeof getDb>,
+): Promise<{ primaryDiagnosis?: CodedDiagnosis; secondaryDiagnoses: CodedDiagnosis[] }> {
+  const primaryDiagnosis = await resolveDiagnosis(input.primaryDiagnosis, db);
+  const secondaryDiagnoses = (
+    await Promise.all((input.secondaryDiagnoses ?? []).map((dx) => resolveDiagnosis(dx, db)))
+  ).filter((dx): dx is CodedDiagnosis => !!dx);
+  return { primaryDiagnosis, secondaryDiagnoses };
+}
+
+/** Every code used on a finalized note bumps the author's shortlist. */
+async function bumpCodeFavorites(doctorId: string | null, diagnoses: (CodedDiagnosis | undefined)[], db: ReturnType<typeof getDb>): Promise<void> {
+  if (!doctorId) return;
+  for (const dx of diagnoses) {
+    if (!dx?.code) continue;
+    await db
+      .insert(providerCodeFavorites)
+      .values({ doctorId, code: dx.code, useCount: 1 })
+      .onConflictDoUpdate({
+        target: [providerCodeFavorites.doctorId, providerCodeFavorites.code],
+        set: { useCount: sql`${providerCodeFavorites.useCount} + 1`, lastUsedAt: new Date() },
+      });
+  }
+}
 
 /**
  * GET /practice/patients/:patientId/notes — every note for the patient, shared
@@ -549,6 +1048,7 @@ router.post(
     const [doc] = docId ? await db.select().from(doctors).where(eq(doctors.id, docId)) : [];
     const patientId = await resolvePatientId(param(req, 'patientId'));
     const dependentId = await dependentIdForAppointment(input.appointmentId);
+    const { primaryDiagnosis, secondaryDiagnoses } = await resolveDiagnoses(input, db);
     const [row] = await db
       .insert(medicalNotes)
       .values({
@@ -564,12 +1064,13 @@ router.post(
         subjective: input.subjective,
         objective: input.objective,
         assessment: input.assessment,
-        primaryDiagnosis: input.primaryDiagnosis ?? null,
-        secondaryDiagnoses: input.secondaryDiagnoses ?? [],
+        primaryDiagnosis: primaryDiagnosis ?? null,
+        secondaryDiagnoses,
         plan: input.plan,
         status: input.status,
       })
       .returning();
+    if (input.status === 'final') await bumpCodeFavorites(docId, [primaryDiagnosis, ...secondaryDiagnoses], db);
     const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
     res.status(201).json(toNote(row!, depName));
   }),
@@ -596,6 +1097,7 @@ router.patch(
     // appointmentId corrected before finalizing, and the dependent tag should
     // follow whichever appointment the note actually documents.
     const dependentId = await dependentIdForAppointment(input.appointmentId);
+    const { primaryDiagnosis, secondaryDiagnoses } = await resolveDiagnoses(input, db);
     const [row] = await db
       .update(medicalNotes)
       .set({
@@ -607,14 +1109,15 @@ router.patch(
         subjective: input.subjective,
         objective: input.objective,
         assessment: input.assessment,
-        primaryDiagnosis: input.primaryDiagnosis ?? null,
-        secondaryDiagnoses: input.secondaryDiagnoses ?? [],
+        primaryDiagnosis: primaryDiagnosis ?? null,
+        secondaryDiagnoses,
         plan: input.plan,
         status: input.status,
         updatedAt: new Date(),
       })
       .where(eq(medicalNotes.id, existing.id))
       .returning();
+    if (input.status === 'final') await bumpCodeFavorites(docId, [primaryDiagnosis, ...secondaryDiagnoses], db);
     const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
     res.json(toNote(row!, depName));
   }),
@@ -651,6 +1154,259 @@ router.post(
   }),
 );
 
+// ── ICD-10 code favorites ───────────────────────────────────────────────────
+
+/**
+ * GET /practice/icd10/favorites — the signed-in doctor's coding shortlist,
+ * ranked pinned-first, then recency-decayed frequency. Not auditAccess-wrapped
+ * — this is the doctor's own usage stats, not patient data.
+ */
+router.get(
+  '/icd10/favorites',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) {
+      res.json([]);
+      return;
+    }
+    const rows = await db
+      .select({
+        code: icd10Codes.code,
+        description: icd10Codes.description,
+        chapter: icd10Codes.chapter,
+        category: icd10Codes.category,
+        isBillable: icd10Codes.isBillable,
+        pinned: providerCodeFavorites.pinned,
+        useCount: providerCodeFavorites.useCount,
+        lastUsedAt: providerCodeFavorites.lastUsedAt,
+      })
+      .from(providerCodeFavorites)
+      .innerJoin(icd10Codes, eq(providerCodeFavorites.code, icd10Codes.code))
+      .where(eq(providerCodeFavorites.doctorId, docId))
+      .orderBy(
+        desc(providerCodeFavorites.pinned),
+        desc(sql`${providerCodeFavorites.useCount} * exp(-extract(epoch from (now() - ${providerCodeFavorites.lastUsedAt})) / 86400.0 / 60)`),
+      );
+    res.json(rows.map((r) => ({ code: r.code, description: r.description, chapter: r.chapter ?? undefined, category: r.category ?? undefined, isBillable: r.isBillable, pinned: r.pinned })));
+  }),
+);
+
+/** POST /practice/icd10/favorites/:code/pin */
+router.post(
+  '/icd10/favorites/:code/pin',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'Only doctors have a code shortlist.');
+    const code = param(req, 'code');
+    await db
+      .insert(providerCodeFavorites)
+      .values({ doctorId: docId, code, pinned: true })
+      .onConflictDoUpdate({
+        target: [providerCodeFavorites.doctorId, providerCodeFavorites.code],
+        set: { pinned: true },
+      });
+    res.status(204).send();
+  }),
+);
+
+/** DELETE /practice/icd10/favorites/:code/pin */
+router.delete(
+  '/icd10/favorites/:code/pin',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const docId = await doctorIdFor(req.user!.id);
+    if (!docId) throw new HttpError(403, 'Only doctors have a code shortlist.');
+    await db
+      .update(providerCodeFavorites)
+      .set({ pinned: false })
+      .where(and(eq(providerCodeFavorites.doctorId, docId), eq(providerCodeFavorites.code, param(req, 'code'))));
+    res.status(204).send();
+  }),
+);
+
+// ── Patient conditions (problem list) ───────────────────────────────────────
+
+/** Map a patient_conditions row to the client PatientCondition shape. */
+export function toCondition(row: PatientConditionRow, dependentName?: string) {
+  return {
+    id: row.id,
+    patientId: row.patientId,
+    dependentId: row.dependentId ?? undefined,
+    dependentName,
+    diagnosis: {
+      code: row.code ?? undefined,
+      description: row.description,
+      label: row.label ?? undefined,
+      codeSystem: row.codeSystem ?? undefined,
+    },
+    clinicalStatus: row.clinicalStatus,
+    onsetDate: row.onsetDate ?? undefined,
+    resolvedDate: row.resolvedDate ?? undefined,
+    sourceNoteId: row.sourceNoteId ?? undefined,
+    addedByName: row.addedByName,
+    notes: row.notes ?? undefined,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt?.toISOString(),
+  };
+}
+
+const conditionInputSchema = z.object({
+  diagnosis: codedDiagnosisSchema,
+  clinicalStatus: z.enum(['active', 'resolved', 'inactive']).optional(),
+  onsetDate: z.string().max(40).optional(),
+  sourceNoteId: z.string().uuid().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+const conditionUpdateSchema = z.object({
+  clinicalStatus: z.enum(['active', 'resolved', 'inactive']).optional(),
+  resolvedDate: z.string().max(40).optional(),
+  onsetDate: z.string().max(40).optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+/**
+ * GET /practice/patients/:patientId/conditions — the patient's problem list,
+ * active and resolved together (the client splits them for display).
+ */
+router.get(
+  '/patients/:patientId/conditions',
+  auditAccess('patient_condition'),
+  asyncHandler(async (req, res) => {
+    const patientId = await resolvePatientId(param(req, 'patientId'));
+    const rows = await getDb()
+      .select()
+      .from(patientConditions)
+      .where(eq(patientConditions.patientId, patientId))
+      .orderBy(desc(patientConditions.createdAt));
+    const depNames = await dependentNamesFor(rows.map((r) => r.dependentId));
+    res.json(rows.map((r) => toCondition(r, r.dependentId ? depNames.get(r.dependentId) : undefined)));
+  }),
+);
+
+/**
+ * POST /practice/patients/:patientId/conditions — add a condition to the
+ * problem list. Idempotent on (patient, code): if an active condition for
+ * this code already exists, it is returned as-is rather than duplicated —
+ * the DB's partial unique index (migration 0032) is the hard backstop.
+ */
+router.post(
+  '/patients/:patientId/conditions',
+  auditAccess('patient_condition'),
+  asyncHandler(async (req, res) => {
+    const input = conditionInputSchema.parse(req.body);
+    const db = getDb();
+    const docId = await doctorIdFor(req.user!.id);
+    const [doc] = docId ? await db.select().from(doctors).where(eq(doctors.id, docId)) : [];
+    const patientId = await resolvePatientId(param(req, 'patientId'));
+    const diagnosis = await resolveDiagnosis(input.diagnosis, db);
+
+    if (diagnosis?.code) {
+      const [existing] = await db
+        .select()
+        .from(patientConditions)
+        .where(
+          and(
+            eq(patientConditions.patientId, patientId),
+            eq(patientConditions.code, diagnosis.code),
+            eq(patientConditions.clinicalStatus, 'active'),
+            isNull(patientConditions.dependentId),
+          ),
+        );
+      if (existing) {
+        res.status(200).json(toCondition(existing));
+        return;
+      }
+    }
+
+    const [row] = await db
+      .insert(patientConditions)
+      .values({
+        patientId,
+        code: diagnosis?.code ?? null,
+        description: diagnosis!.description,
+        label: diagnosis?.label ?? null,
+        codeSystem: diagnosis?.codeSystem ?? null,
+        clinicalStatus: input.clinicalStatus ?? 'active',
+        onsetDate: input.onsetDate ?? null,
+        sourceNoteId: input.sourceNoteId ?? null,
+        addedBy: docId,
+        addedByName: doc?.name ?? req.user!.email,
+        notes: input.notes ?? null,
+      })
+      .returning();
+    res.status(201).json(toCondition(row!));
+  }),
+);
+
+/**
+ * PATCH /practice/conditions/:id — the only mutation on an existing
+ * condition. Cannot change `code` or `description` (spec D-condition): a
+ * wrong code is resolved and a new condition added, preserving the record of
+ * what was believed and when.
+ */
+router.patch(
+  '/conditions/:id',
+  auditAccess('patient_condition'),
+  asyncHandler(async (req, res) => {
+    const input = conditionUpdateSchema.parse(req.body);
+    const db = getDb();
+    const [existing] = await db.select().from(patientConditions).where(eq(patientConditions.id, param(req, 'id')));
+    if (!existing) throw new HttpError(404, 'Condition not found');
+    const [row] = await db
+      .update(patientConditions)
+      .set({
+        clinicalStatus: input.clinicalStatus ?? existing.clinicalStatus,
+        resolvedDate: input.resolvedDate ?? existing.resolvedDate,
+        onsetDate: input.onsetDate ?? existing.onsetDate,
+        notes: input.notes ?? existing.notes,
+        updatedAt: new Date(),
+      })
+      .where(eq(patientConditions.id, existing.id))
+      .returning();
+    const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
+    res.json(toCondition(row!, depName));
+  }),
+);
+
+// ── Symptom logs (provider read) ────────────────────────────────────────────
+
+/** Map a symptom_logs row to the client SymptomLog shape (minus `label` — resolved client-side from the bundled catalog by symptomKey). */
+export function toSymptomLog(row: SymptomLogRow) {
+  return {
+    id: row.id,
+    symptomKey: row.symptomKey,
+    suggestedCode: row.suggestedCode ?? undefined,
+    severity: row.severity ?? undefined,
+    startedAt: row.startedAt,
+    appointmentId: row.appointmentId ?? undefined,
+    notes: row.notes ?? undefined,
+    resolvedAt: row.resolvedAt?.toISOString(),
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/**
+ * GET /practice/patients/:patientId/symptoms — every symptom log tied to this
+ * patient, for the DiagnosisPicker's "For this patient" candidates band (spec
+ * §7.2). Returns everything; the client narrows to the last 30 days / this
+ * appointment, since that's a display concern, not an access concern.
+ */
+router.get(
+  '/patients/:patientId/symptoms',
+  asyncHandler(async (req, res) => {
+    const patientId = await resolvePatientId(param(req, 'patientId'));
+    const rows = await getDb()
+      .select()
+      .from(symptomLogs)
+      .where(eq(symptomLogs.userId, patientId))
+      .orderBy(desc(symptomLogs.createdAt));
+    res.json(rows.map(toSymptomLog));
+  }),
+);
+
 // ── Prescriptions ───────────────────────────────────────────────────────────
 
 /** Map a prescription row to the client shape. */
@@ -681,6 +1437,12 @@ export function toPrescription(p: PrescriptionRow, pharmacyName?: string, depend
     pharmacyName,
     fulfillmentStatus: p.fulfillmentStatus,
     fulfillmentNote: p.fulfillmentNote ?? undefined,
+    // Tracking (client feedback, Dec 2026): when it was sent, separate from
+    // the prescribed date, and how the refills are running down.
+    referredAt: p.referredAt?.toISOString(),
+    fillCount: p.fillCount,
+    refillsRemaining: refillsLeft(p),
+    lastFilledAt: p.lastFilledAt?.toISOString(),
     createdAt: p.createdAt.toISOString(),
   };
 }
@@ -822,8 +1584,16 @@ router.post(
 
     const [existing] = await db.select().from(prescriptions).where(eq(prescriptions.id, param(req, 'id')));
     if (!existing) throw new HttpError(404, 'Prescription not found');
-    if (['accepted', 'ready', 'collected'].includes(existing.fulfillmentStatus)) {
+    if (existing.status !== 'active') {
+      throw new HttpError(409, 'This prescription is no longer active.');
+    }
+    if (['accepted', 'ready'].includes(existing.fulfillmentStatus)) {
       throw new HttpError(409, `This prescription is already being filled (${existing.fulfillmentStatus}).`);
+    }
+    // After a fill, sending it again is a refill request, so it needs one left.
+    // (Re-sending while 'sent' or 'rejected' is a plain resend.)
+    if (existing.fulfillmentStatus === 'collected' && refillsLeft(existing) === 0) {
+      throw new HttpError(409, 'No refills are left on this prescription.');
     }
 
     const [pharmacy] = await db.select().from(pharmacies).where(eq(pharmacies.id, pharmacyId));
@@ -1068,8 +1838,83 @@ router.post(
 /** Minimum a doctor can withdraw at once — mirrors the app's mock (CashOutScreen). */
 const MIN_CASHOUT = 1000;
 
-function toEarningItem(r: EarningsLedgerRow) {
-  return { id: r.id, kind: r.kind, title: r.title, date: r.date, time: r.time, amount: r.amount, status: r.status };
+/**
+ * The Reports tab's per-row columns, resolved alongside the ledger:
+ *   - an earning gets the visit's fee split from its settled payment —
+ *     grossAmount (the consultation fee), platformFee (the commission withheld)
+ *     and netAmount (what was credited), so gross − fee = net always holds.
+ *     VAT and the patient-side service charge are deliberately absent: they're
+ *     on the patient's bill and never touch the provider's money.
+ *   - a withdrawal gets the rail it went out on and the masked destination
+ *     snapshotted on the payout ("GTBank ••••4321").
+ * Legacy rows with no settled payment / payout to join leave these unset
+ * rather than guessing.
+ */
+interface EarningReportFields {
+  patientName?: string;
+  grossAmount?: number;
+  platformFee?: number;
+  netAmount?: number;
+  method?: 'flutterwave_bank' | 'paypal';
+  destination?: string;
+}
+
+async function earningReportFields(rows: EarningsLedgerRow[]): Promise<Map<string, EarningReportFields>> {
+  const db = getDb();
+  const fields = new Map<string, EarningReportFields>();
+
+  const apptIds = [...new Set(rows.map((r) => r.appointmentId).filter((id): id is string => !!id))];
+  if (apptIds.length) {
+    const settled = await db
+      .select()
+      .from(payments)
+      .where(and(inArray(payments.appointmentId, apptIds), eq(payments.status, 'succeeded')))
+      .orderBy(desc(payments.createdAt));
+    const paymentByAppt = new Map<string, (typeof settled)[number]>();
+    for (const p of settled) if (p.appointmentId && !paymentByAppt.has(p.appointmentId)) paymentByAppt.set(p.appointmentId, p);
+    // Who the visit was FOR — the dependent on a proxy booking. The ledger's
+    // own title is the account holder, captured at credit time.
+    const visits = await db.select().from(appointments).where(inArray(appointments.id, apptIds));
+    const names = await patientNamesFor(visits);
+
+    for (const r of rows) {
+      if (r.kind !== 'earning' || !r.appointmentId) continue;
+      const p = paymentByAppt.get(r.appointmentId);
+      const hasSplit = p?.consultationFee != null && p.providerCommission != null;
+      fields.set(r.id, {
+        patientName: names.get(r.appointmentId),
+        grossAmount: hasSplit ? p!.consultationFee! : undefined,
+        platformFee: hasSplit ? p!.providerCommission! : undefined,
+        netAmount: r.amount,
+      });
+    }
+  }
+
+  const payoutIds = [...new Set(rows.map((r) => r.payoutId).filter((id): id is string => !!id))];
+  if (payoutIds.length) {
+    const sent = await db.select().from(payouts).where(inArray(payouts.id, payoutIds));
+    const payoutById = new Map(sent.map((p) => [p.id, p]));
+    for (const r of rows) {
+      const p = r.payoutId ? payoutById.get(r.payoutId) : undefined;
+      if (r.kind === 'withdrawal' && p) fields.set(r.id, { method: p.rail, destination: p.destinationLabel });
+    }
+  }
+  return fields;
+}
+
+function toEarningItem(r: EarningsLedgerRow, extra?: EarningReportFields) {
+  return {
+    id: r.id,
+    kind: r.kind,
+    title: r.title,
+    date: r.date,
+    time: r.time,
+    amount: r.amount,
+    status: r.status,
+    // The visit's own date — the ledger stores it at credit time.
+    appointmentDate: r.kind === 'earning' ? r.date : undefined,
+    ...extra,
+  };
 }
 
 /**
@@ -1081,7 +1926,7 @@ function toEarningItem(r: EarningsLedgerRow) {
  * date, a demo-data shortcut that happens to hold because the seed data is
  * always recent.
  */
-function summarizeEarnings(rows: EarningsLedgerRow[]) {
+function summarizeEarnings(rows: EarningsLedgerRow[], reportFields?: Map<string, EarningReportFields>) {
   const now = new Date();
   let balance = 0;
   let pending = 0;
@@ -1102,7 +1947,7 @@ function summarizeEarnings(rows: EarningsLedgerRow[]) {
       if (item.status === 'pending') pending += item.amount;
     }
   }
-  return { balance, thisMonth, pending, currency: 'NGN', items: rows.map(toEarningItem) };
+  return { balance, thisMonth, pending, currency: 'NGN', items: rows.map((r) => toEarningItem(r, reportFields?.get(r.id))) };
 }
 
 /** GET /practice/earnings — the doctor's wallet: balance + earnings ledger. */
@@ -1113,7 +1958,7 @@ router.get(
     if (!docId) throw new HttpError(403, 'No doctor profile is linked to this account yet.');
     const db = getDb();
     const rows = await db.select().from(earningsLedger).where(eq(earningsLedger.doctorId, docId)).orderBy(desc(earningsLedger.createdAt));
-    res.json(summarizeEarnings(rows));
+    res.json(summarizeEarnings(rows, await earningReportFields(rows)));
   }),
 );
 
@@ -1255,7 +2100,7 @@ router.post(
       .from(earningsLedger)
       .where(eq(earningsLedger.doctorId, docId))
       .orderBy(desc(earningsLedger.createdAt));
-    res.status(201).json(summarizeEarnings(updated));
+    res.status(201).json(summarizeEarnings(updated, await earningReportFields(updated)));
   }),
 );
 

@@ -5,6 +5,7 @@ import { getDb } from '../db/client';
 import { appointments, complaints, contentBlocks, conversations, currencies, doctors, earningsLedger, messages, payments, payouts, pharmacies, platformSettings, prescriptions, promoCodes, promoRedemptions, providerApplications, reviews, supportMessages, users } from '../db/schema';
 import { env } from '../config/env';
 import { HttpError } from '../lib/errors';
+import { refillsLeft } from '../lib/prescriptions';
 import { asyncHandler, param } from '../lib/http';
 import { formatJoined, formatNaira } from '../lib/format';
 import { requireAuth, requireAccountType } from '../middleware/auth';
@@ -483,6 +484,8 @@ router.get(
           // can distinguish "not applicable" from "off".
           doctorId: linked?.id,
           canProvideInHome: linked?.canProvideInHome,
+          patientCount: linked?.patientCount,
+          yearsExperience: linked?.yearsExperience,
           // Only present once approval has created a directory pharmacies
           // row. `pharmacyActive` mirrors canProvideInHome's toggle pattern.
           pharmacyId: linkedPharmacy?.id,
@@ -525,22 +528,33 @@ router.patch(
 );
 
 /**
- * PATCH /admin/doctors/:id — toggle a bookable provider's in-home care
- * privilege (task 2.3). Deliberately narrow — the only admin-editable doctor
- * field today, not a general doctor-editing endpoint.
+ * PATCH /admin/doctors/:id — admin-editable doctor fields: in-home care
+ * privilege (task 2.3) and the profile stats shown on DoctorOverviewScreen
+ * ("X patients", "Y years experience") — self-reported, not derived from any
+ * ledger, so an admin is the only source of truth for correcting them.
+ * Partial patch, not a full replace.
  */
 router.patch(
   '/doctors/:id',
   asyncHandler(async (req, res) => {
-    const { canProvideInHome } = z.object({ canProvideInHome: z.boolean() }).parse(req.body);
+    const input = z
+      .object({
+        canProvideInHome: z.boolean().optional(),
+        patientCount: z.number().int().min(0).optional(),
+        yearsExperience: z.number().int().min(0).optional(),
+      })
+      .parse(req.body);
+    if (!Object.keys(input).length) throw new HttpError(400, 'Nothing to update.');
+
     const db = getDb();
-    const [row] = await db
-      .update(doctors)
-      .set({ canProvideInHome })
-      .where(eq(doctors.id, param(req, 'id')))
-      .returning();
+    const [row] = await db.update(doctors).set(input).where(eq(doctors.id, param(req, 'id'))).returning();
     if (!row) throw new HttpError(404, 'Provider not found');
-    res.json({ id: row.id, canProvideInHome: row.canProvideInHome });
+    res.json({
+      id: row.id,
+      canProvideInHome: row.canProvideInHome,
+      patientCount: row.patientCount,
+      yearsExperience: row.yearsExperience,
+    });
   }),
 );
 
@@ -625,7 +639,8 @@ async function createEntityForApproval(
         // The application's `location` doubles as the pharmacy's directory
         // address — same field, same meaning, no separate address input.
         address: row.location,
-        fax: user?.phone ?? '',
+        phone: user?.phone ?? '',
+        email: user?.email ?? null,
       })
       .returning();
     return { pharmacyId: created!.id };
@@ -1126,21 +1141,40 @@ router.patch(
       throw new HttpError(400, 'Give a reason when rejecting — the patient and prescriber both see it.');
     }
 
+    // A collected fill counts toward the refills; the one that uses the last
+    // of them retires the prescription (shown to doctors as Inactive).
+    const fillCount = status === 'collected' ? existing.fillCount + 1 : existing.fillCount;
+    const exhausted = status === 'collected' && refillsLeft({ refills: existing.refills, fillCount }) === 0;
+
     const [row] = await db
       .update(prescriptions)
-      .set({ fulfillmentStatus: status, fulfillmentNote: note ?? null })
+      .set({
+        fulfillmentStatus: status,
+        fulfillmentNote: note ?? null,
+        ...(status === 'collected' ? { fillCount, lastFilledAt: new Date() } : {}),
+        ...(exhausted ? { status: 'completed' as const } : {}),
+      })
       .where(eq(prescriptions.id, existing.id))
       .returning();
 
     const MESSAGES: Record<string, string> = {
       accepted: `${existing.drug} is being prepared by your pharmacy.`,
       ready: `${existing.drug} is ready to collect.`,
-      collected: `${existing.drug} has been marked as collected.`,
+      collected: exhausted
+        ? `${existing.drug} has been marked as collected. No refills are left.`
+        : `${existing.drug} has been marked as collected.`,
       rejected: `Your pharmacy could not fill ${existing.drug}: ${note ?? ''}`.trim(),
     };
     await notify(existing.patientId, 'Prescription Update', MESSAGES[status]!);
 
-    res.json({ id: row!.id, fulfillmentStatus: row!.fulfillmentStatus, fulfillmentNote: row!.fulfillmentNote ?? undefined });
+    res.json({
+      id: row!.id,
+      status: row!.status,
+      fulfillmentStatus: row!.fulfillmentStatus,
+      fulfillmentNote: row!.fulfillmentNote ?? undefined,
+      fillCount: row!.fillCount,
+      refillsRemaining: refillsLeft(row!),
+    });
   }),
 );
 

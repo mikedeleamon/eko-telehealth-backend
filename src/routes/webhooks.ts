@@ -133,7 +133,24 @@ interface StreamWebhookEvent {
     text?: string;
     user?: { id?: string };
     created_at?: string;
+    attachments?: { type?: string; image_url?: string; asset_url?: string; title?: string; fallback?: string }[];
   };
+}
+
+/**
+ * This client only ever sends one attachment per message (see
+ * StreamChatService.sendAttachment), even though Stream's own schema allows
+ * several — so we only ever look at the first.
+ */
+function firstAttachment(
+  attachments: NonNullable<StreamWebhookEvent['message']>['attachments'],
+): { url: string; name: string; type: 'image' | 'file' } | null {
+  const a = attachments?.[0];
+  if (!a) return null;
+  const isImage = a.type === 'image';
+  const url = isImage ? a.image_url : a.asset_url;
+  if (!url) return null;
+  return { url, name: a.title ?? a.fallback ?? 'Attachment', type: isImage ? 'image' : 'file' };
 }
 
 /**
@@ -344,6 +361,11 @@ router.post(
       // the original never leaves this handler except into original_text.
       const original = message.text ?? '';
       const { text: safeText, redacted } = redactContactInfo(original);
+      const attachment = firstAttachment(message.attachments);
+      // A photo/file sent with no caption has empty `text` — give the
+      // conversation list and the notification something to show instead of
+      // a blank preview.
+      const previewText = safeText || (attachment ? (attachment.type === 'image' ? '📷 Photo' : `📎 ${attachment.name}`) : '');
 
       if (redacted) {
         // Overwrite the copy Stream already delivered. Best-effort and first,
@@ -374,13 +396,16 @@ router.post(
               // Only kept when we actually masked something — we do not store a
               // second copy of ordinary conversation.
               originalText: redacted ? original : null,
+              attachmentUrl: attachment?.url ?? null,
+              attachmentName: attachment?.name ?? null,
+              attachmentType: attachment?.type ?? null,
               createdAt: message.created_at ? new Date(message.created_at) : new Date(),
             })
             .onConflictDoNothing({ target: messages.streamId }); // dedupe retries
           await db
             .update(conversations)
             .set({
-              lastMessage: safeText,
+              lastMessage: previewText,
               updatedAt: new Date(),
               unread: senderId === conversation.patientId ? conversation.unread : conversation.unread + 1,
             })
@@ -390,9 +415,9 @@ router.post(
           // when the doctor profile is linked to an account.
           if (senderId === conversation.patientId) {
             const [doc] = await db.select().from(doctors).where(eq(doctors.id, conversation.doctorId));
-            if (doc?.userId) await notify(doc.userId, 'New Message', safeText || 'You have a new message.');
+            if (doc?.userId) await notify(doc.userId, 'New Message', previewText || 'You have a new message.');
           } else {
-            await notify(conversation.patientId, 'New Message', safeText || 'You have a new message.');
+            await notify(conversation.patientId, 'New Message', previewText || 'You have a new message.');
           }
         }
       } catch (err) {

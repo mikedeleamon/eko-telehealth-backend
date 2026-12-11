@@ -63,7 +63,7 @@ only on the backend. The app only ever needs the *public* Stream API key
 
 Client (mobile): `/auth/{login,signup,forgot-password,verify}`, `/doctors`,
 `/appointments`, `GET|POST /conversations`, `/conversations/:id/messages`,
-`/notifications`, `/practice/{patients,agenda}`, `/payments/intent`,
+`/notifications`, `/practice/patients`, `/payments/intent`,
 `/calls/token`, `/chat/token`, `/uploads/presign`.
 Admin: `/admin/{stats,providers/applications,reviews,users,appointments}` (+ decision POSTs).
 Provider callbacks: `/webhooks/{flutterwave,paypal,stream}`.
