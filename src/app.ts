@@ -3,6 +3,9 @@ import express from 'express';
 import { configured, env } from './config/env';
 import { errorHandler } from './middleware/error';
 import adminRoutes from './routes/admin';
+import adminAnnouncementRoutes from './routes/adminAnnouncements';
+import adminCatalogRoutes from './routes/adminCatalogs';
+import adminQaRoutes from './routes/adminQa';
 import appointmentRoutes from './routes/appointments';
 import authRoutes from './routes/auth';
 import bankRoutes from './routes/banks';
@@ -13,6 +16,7 @@ import contentRoutes from './routes/content';
 import conversationRoutes from './routes/conversations';
 import currencyRoutes from './routes/currencies';
 import doctorRoutes from './routes/doctors';
+import insuranceProviderRoutes from './routes/insuranceProviders';
 import meRoutes from './routes/me';
 import notificationRoutes from './routes/notifications';
 import paymentRoutes from './routes/payments';
@@ -74,6 +78,7 @@ export function createApp() {
   app.use('/reviews', reviewRoutes);
   app.use('/complaints', complaintRoutes);
   app.use('/currencies', currencyRoutes);
+  app.use('/insurance-providers', insuranceProviderRoutes);
   app.use('/pharmacies', pharmacyRoutes);
   app.use('/reference', referenceRoutes);
   app.use('/banks', bankRoutes);
@@ -83,6 +88,9 @@ export function createApp() {
   // Provider callbacks + admin console
   app.use('/webhooks', webhookRoutes);
   app.use('/admin', adminRoutes);
+  app.use('/admin', adminCatalogRoutes);
+  app.use('/admin', adminAnnouncementRoutes);
+  app.use('/admin', adminQaRoutes);
 
   app.use((_req, res) => res.status(404).json({ message: 'Not found' }));
   app.use(errorHandler);

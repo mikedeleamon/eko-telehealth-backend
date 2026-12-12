@@ -18,6 +18,14 @@
 
 export type VisitType = 'Video Visit' | 'Clinic Visit' | 'Home Visit';
 
+/**
+ * Visit types delivered digitally, which is what Nigerian VAT applies to
+ * (client confirmed, Dec 2026). In-person care (clinic/home) is exempt. A
+ * future audio-only consult type must be added here so it's taxed too; an
+ * audio call inside a Video Visit is already covered.
+ */
+export const DIGITALLY_DELIVERED: ReadonlySet<VisitType> = new Set<VisitType>(['Video Visit']);
+
 export interface PricingRates {
   /** Patient-side platform fee, as a fraction of the consultation fee (e.g. 0.10 = 10%). */
   serviceChargePct: number;
@@ -65,7 +73,7 @@ export function computeFeeBreakdown(
 
   const serviceCharge = round(consultationFee * rates.serviceChargePct);
   const providerCommission = round(consultationFee * rates.commissionPct);
-  const vat = visitType === 'Video Visit' ? round(consultationFee * rates.vatPct) : 0;
+  const vat = DIGITALLY_DELIVERED.has(visitType) ? round(consultationFee * rates.vatPct) : 0;
 
   // Capped at the platform's own share (serviceCharge + providerCommission) —
   // NOT consultationFee + serviceCharge. A discount is a marketing cost the

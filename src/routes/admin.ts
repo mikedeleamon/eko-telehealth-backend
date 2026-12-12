@@ -558,27 +558,8 @@ router.patch(
   }),
 );
 
-/**
- * PATCH /admin/pharmacies/:id — toggle a directory pharmacy active/inactive
- * (Batch 3 Phase 3). Mirrors PATCH /admin/doctors/:id's scope: the only
- * admin-editable field post-approval, not a general pharmacy-editing
- * endpoint — there's no self-service dashboard for a pharmacy to edit its
- * own details this batch.
- */
-router.patch(
-  '/pharmacies/:id',
-  asyncHandler(async (req, res) => {
-    const { active } = z.object({ active: z.boolean() }).parse(req.body);
-    const db = getDb();
-    const [row] = await db
-      .update(pharmacies)
-      .set({ active })
-      .where(eq(pharmacies.id, param(req, 'id')))
-      .returning();
-    if (!row) throw new HttpError(404, 'Pharmacy not found');
-    res.json({ id: row.id, active: row.active });
-  }),
-);
+// PATCH /admin/pharmacies/:id moved to routes/adminCatalogs.ts (Dec 2026),
+// which now edits every directory field, not just `active`.
 
 /**
  * Creates the entity a provider type needs once its application is

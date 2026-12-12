@@ -68,6 +68,8 @@ SELECT migration, applied FROM (VALUES
   ('0039_pharmacy_phone_email',                   EXISTS (SELECT 1 FROM col WHERE t='pharmacy_preferences' AND c='email')),
   ('0040_profile_details_and_patient_response',   EXISTS (SELECT 1 FROM col WHERE t='appointments' AND c='patient_response')),
   ('0041_doctor_flow_phase3',                     to_regclass('public.patient_blocks') IS NOT NULL
-                                                  AND EXISTS (SELECT 1 FROM con WHERE name='audit_log_resource_type_check' AND def LIKE '%patient_block%'))
+                                                  AND EXISTS (SELECT 1 FROM con WHERE name='audit_log_resource_type_check' AND def LIKE '%patient_block%')),
+  ('0042_admin_catalogs_announcements_qa',        to_regclass('public.qa_reviews') IS NOT NULL
+                                                  AND EXISTS (SELECT 1 FROM col WHERE t='notifications' AND c='read_at'))
 ) AS m(migration, applied)
 ORDER BY migration;

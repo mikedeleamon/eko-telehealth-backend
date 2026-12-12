@@ -387,6 +387,27 @@ export const notifications = pgTable('notifications', {
     .notNull(),
   title: text('title').notNull(),
   body: text('body').notNull(),
+  /** Null = unread. Drives the app's bell badge. */
+  readAt: timestamp('read_at', { withTimezone: true }),
+  /** Set when the user clears it; hidden from GET /notifications after. */
+  dismissedAt: timestamp('dismissed_at', { withTimezone: true }),
+  /** Set when this row is one recipient's copy of an admin announcement. */
+  announcementId: uuid('announcement_id').references(() => announcements.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * Admin-written "What's new" / health tip (client feedback Dec 2026, A2).
+ * Publishing fans out one `notifications` row per recipient; this row is the
+ * record of what was sent, to whom, and how many people got it.
+ */
+export const announcements = pgTable('announcements', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  audience: text('audience').$type<'all' | 'patients' | 'doctors'>().notNull().default('all'),
+  createdByUserId: uuid('created_by_user_id').references(() => users.id),
+  recipientCount: integer('recipient_count').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -719,6 +740,35 @@ export const pharmacies = pgTable('pharmacies', {
   /** Legacy, superseded by `phone`. Kept so no data is dropped; no longer written. */
   fax: text('fax').notNull().default(''),
   active: boolean('active').notNull().default(true),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * Insurers/HMOs offered in the app's Insurance dropdown (A3). Admin-managed;
+ * only active rows are served to the app. Name is unique case-insensitively
+ * (see migration 0042).
+ */
+export const insuranceProviders = pgTable('insurance_providers', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull(),
+  active: boolean('active').notNull().default(true),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * A QA doctor's review of a finished visit (A5). Admin-only, never shown to
+ * patients. A visit can be reviewed more than once; the newest row is its
+ * current state. 'flagged' notifies the treating doctor.
+ */
+export const qaReviews = pgTable('qa_reviews', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  appointmentId: uuid('appointment_id')
+    .notNull()
+    .references(() => appointments.id, { onDelete: 'cascade' }),
+  reviewerUserId: uuid('reviewer_user_id').references(() => users.id),
+  reviewerName: text('reviewer_name').notNull(),
+  outcome: text('outcome').$type<'ok' | 'flagged'>().notNull(),
+  comment: text('comment'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -1120,6 +1170,8 @@ export const prescriptions = pgTable('prescriptions', {
    */
   fillCount: integer('fill_count').notNull().default(0),
   lastFilledAt: timestamp('last_filled_at', { withTimezone: true }),
+  /** Last time the patient was emailed a copy to take to any pharmacy (A4). */
+  patientCopySentAt: timestamp('patient_copy_sent_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -1333,3 +1385,6 @@ export type ContentBlockRow = typeof contentBlocks.$inferSelect;
 export type PharmacyRow = typeof pharmacies.$inferSelect;
 export type PharmacyPreferenceRow = typeof pharmacyPreferences.$inferSelect;
 export type VitalsChangeRow = typeof vitalsChanges.$inferSelect;
+export type AnnouncementRow = typeof announcements.$inferSelect;
+export type InsuranceProviderRow = typeof insuranceProviders.$inferSelect;
+export type QaReviewRow = typeof qaReviews.$inferSelect;

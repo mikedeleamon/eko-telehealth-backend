@@ -64,6 +64,7 @@ import { formatLagosClockTime, formatLagosDate, lagosDateTimeToUtc } from '../li
 import { createAndDispatchPayout } from '../services/payouts';
 import { bucketKey, bucketLabel, bucketsIn, pctChange, resolveRange } from '../services/revenue';
 import { notify } from '../services/notify';
+import { emailPatientCopy, emailPharmacyReferral, prescriptionPatient } from '../services/prescriptionEmail';
 import { patientNameFor, patientNamesFor, toAppointment } from './appointments';
 import { capabilitiesFor } from '../lib/providerCapabilities';
 
@@ -1443,6 +1444,7 @@ export function toPrescription(p: PrescriptionRow, pharmacyName?: string, depend
     fillCount: p.fillCount,
     refillsRemaining: refillsLeft(p),
     lastFilledAt: p.lastFilledAt?.toISOString(),
+    patientCopySentAt: p.patientCopySentAt?.toISOString(),
     createdAt: p.createdAt.toISOString(),
   };
 }
@@ -1600,6 +1602,7 @@ router.post(
     if (!pharmacy) throw new HttpError(404, 'Pharmacy not found');
     if (!pharmacy.active) throw new HttpError(409, `${pharmacy.name} is not currently accepting referrals.`);
 
+    const isRefill = existing.fulfillmentStatus === 'collected';
     const [row] = await db
       .update(prescriptions)
       .set({ pharmacyId, fulfillmentStatus: 'sent', fulfillmentNote: null, referredAt: new Date() })
@@ -1613,8 +1616,58 @@ router.post(
       'Prescription Sent to Pharmacy',
       `Your ${existing.drug} prescription was sent to ${pharmacy.name}.`,
     );
+    // Email-first pharmacy loop (A4): the pharmacy gets the prescription in
+    // its inbox. Until the pharmacy portal exists, admins record the outcome
+    // at /admin/prescriptions.
+    const patient = await prescriptionPatient(row!);
+    await emailPharmacyReferral(row!, pharmacy, patient?.name ?? 'Patient', isRefill);
     const depName = row!.dependentId ? (await dependentNamesFor([row!.dependentId])).get(row!.dependentId) : undefined;
     res.json(toPrescription(row!, pharmacy.name, depName));
+  }),
+);
+
+/**
+ * POST /practice/prescriptions/:id/patient-copy — instead of a participating
+ * pharmacy, give the patient a copy to take to any pharmacy (A4). Emailed to
+ * the patient's account; a walk-in with no account gets a 409 so the doctor
+ * knows to hand it over another way.
+ */
+router.post(
+  '/prescriptions/:id/patient-copy',
+  auditAccess('prescription'),
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const [existing] = await db.select().from(prescriptions).where(eq(prescriptions.id, param(req, 'id')));
+    if (!existing) throw new HttpError(404, 'Prescription not found');
+    if (existing.status !== 'active') throw new HttpError(409, 'This prescription is no longer active.');
+
+    const patient = await prescriptionPatient(existing);
+    if (!patient?.email) {
+      throw new HttpError(409, "This patient doesn't have an Eko account, so there's no email to send a copy to.");
+    }
+    await emailPatientCopy(existing, { ...patient, email: patient.email });
+
+    const [row] = await db
+      .update(prescriptions)
+      .set({ patientCopySentAt: new Date() })
+      .where(eq(prescriptions.id, existing.id))
+      .returning();
+    await notify(
+      existing.patientId,
+      'Prescription Ready',
+      `${existing.doctorName} emailed you your ${existing.drug} prescription. Show it at any pharmacy.`,
+    );
+    const [pharmacyNames, depNames] = await Promise.all([
+      pharmacyNamesFor([row!]),
+      dependentNamesFor([row!.dependentId]),
+    ]);
+    res.json(
+      toPrescription(
+        row!,
+        row!.pharmacyId ? pharmacyNames.get(row!.pharmacyId) : undefined,
+        row!.dependentId ? depNames.get(row!.dependentId) : undefined,
+      ),
+    );
   }),
 );
 
